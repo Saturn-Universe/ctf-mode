@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/ctf-mode.png" width="128" height="128" alt="">
+</p>
+
 # Saturn CTF Mode Bundle (`ctf-mode`)
 
 独立的 Saturn **Mode Bundle v1**（`ctf@1`），适配 Saturn `>= 0.1.2-dev.14`。内置多题并行编排、角色级工具硬隔离、动态止损与断点续派、实时 WebUI 看板、CTFd / GZCTF / CTF Plus 平台联动、分题证据账本，以及与 `knowledge-wiki` 的全自动、零人工介入跨 Mode 自我强化闭环。
