@@ -1,0 +1,166 @@
+[bundle]
+schema_version = 1
+name = "ctf-mode"
+version = "0.2.0"
+min_saturn_version = "0.1.2-dev.14"
+license = "AGPL-3.0-only"
+homepage = "https://github.com/Saturn-Universe/ctf-mode"
+description = "Multi-challenge parallel CTF orchestration bundle with role tool isolation, dynamic stop-loss, and automatic Knowledge Wiki reinforcement."
+
+[modes."ctf@1"]
+display_name = "多题并行编排模式"
+description = "多题并行解题编排模式（Docker 隔离沙箱、角色级工具硬隔离、动态止损、本地看板进度、分题账本、平台联动与 Knowledge Wiki 自我强化闭环）"
+
+[modes."ctf@1".prompts]
+instructions_file = "./prompts/instructions.md"
+
+[[modes."ctf@1".prompts.roles.main]]
+id = "ctf:coordinator"
+priority = 45
+required = true
+mode = "append"
+text_file = "./prompts/main.md"
+
+[[modes."ctf@1".prompts.roles.worker]]
+id = "ctf:worker"
+priority = 45
+required = true
+mode = "append"
+text_file = "./prompts/worker.md"
+
+[modes."ctf@1".tools]
+workspace_tools = true
+builtin_agent_tools = true
+permission_mode = "default"
+denied_tools = ["run_readonly_command", "run_process"]
+
+[modes."ctf@1".tools.roles.main]
+denied_tools = [
+  "shell",
+  "write_file",
+  "edit_file",
+  "apply_patch",
+  "run_process",
+  "start_process",
+  "write_process",
+  "stop_process",
+  "sandbox_target_up",
+  "sandbox_target_logs",
+  "sandbox_target_down",
+]
+
+[modes."ctf@1".tools.roles.worker]
+denied_tools = [
+  "ctf_platform_connect",
+  "ctf_platform_sync",
+  "ctf_board_init",
+  "ctf_board_register",
+  "ctf_scan_workspace",
+  "ctf_export_writeup",
+]
+
+[modes."ctf@1".reasoning]
+main_effort = "medium"
+worker_effort = "high"
+
+[modes."ctf@1".team]
+async_coordinator = true
+default_concurrency = 3
+max_concurrency = 5
+max_active_depth1 = 3
+max_depth = 2
+worker_soft_checkpoint_ms = 300000
+coordinator_poll_interval_ms = 600000
+
+[modes."ctf@1".limits]
+max_model_attempts = 0
+max_tool_calls = 0
+max_steps = 0
+max_total_tokens = 0
+wall_time_ms = 0
+subagent_wall_time_ms = 0
+subagent_max_model_attempts = 0
+model_timeout_ms = 600000
+stream_idle_timeout_ms = 600000
+request_total_timeout_ms = 600000
+tool_timeout_ms = 1800000
+shell_timeout_ms = 300000
+
+[modes."ctf@1".retry]
+model_max_attempts_per_call = 5
+tool_max_attempts_per_call = 1
+base_delay_ms = 2000
+max_delay_ms = 20000
+
+[modes."ctf@1".compaction]
+enabled = true
+threshold_ratio = 0.72
+min_recent_steps = 4
+summary_timeout_ms = 180000
+
+[modes."ctf@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "ghcr.io/saturn-universe/saturn/saturn-sandbox:latest"
+network = "bridge"
+cap_add = ["SYS_PTRACE"]
+tmpfs_size_mb = 512
+fallback_policy = "fail_closed"
+allow_target_services = true
+worker_allow_target_services = true
+max_targets_per_run = 2
+max_concurrent_containers = 6
+allowed_target_capabilities = ["SYS_CHROOT"]
+
+[modes."ctf@1".sandbox.resources]
+cpus = 2
+memory_mb = 2048
+pids_limit = 256
+disk_soft_limit_mb = 8192
+
+[modes."ctf@1".sandbox.retention]
+mode = "ttl"
+ttl_hours = 24
+
+[modes."ctf@1".plugins.ctf]
+enabled = true
+entry = "./plugin/index.mjs"
+allowed_tools = [
+  "ctf_board_status",
+  "ctf_query_ledger",
+  "ctf_scan_workspace",
+  "ctf_board_init",
+  "ctf_board_register",
+  "ctf_board_update",
+  "ctf_record_fact",
+  "ctf_record_hypothesis",
+  "ctf_export_writeup",
+  "ctf_platform_connect",
+  "ctf_platform_sync",
+  "ctf_platform_instance",
+  "ctf_platform_submit",
+]
+read_only_tools = [
+  "ctf_board_status",
+  "ctf_query_ledger",
+]
+auto_approve_tools = [
+  "ctf_scan_workspace",
+  "ctf_board_init",
+  "ctf_board_register",
+  "ctf_board_update",
+  "ctf_record_fact",
+  "ctf_record_hypothesis",
+  "ctf_export_writeup",
+]
+
+[modes."ctf@1".plugins.ctf.config]
+max_active_challenges = 3
+max_helpers_per_challenge = 2
+board_port = 0
+coordinator_poll_interval_ms = 600000
+auto_submit = false
+max_remote_instances = 1
+instance_cooldown_ms = 30000
+auto_stop_on_solve = true
+wiki_raw_dir = ".saturn-wiki/raw/ctf"
