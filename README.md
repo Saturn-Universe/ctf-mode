@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/ctf-mode.png" width="128" height="128" alt="">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ctf-mode-pixel-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/ctf-mode-pixel-light.svg">
+    <img src="assets/ctf-mode-pixel-light.svg" width="128" height="128" alt="">
+  </picture>
 </p>
 
 # Saturn CTF Mode Bundle (`ctf-mode`)
