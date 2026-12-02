@@ -1,0 +1,10 @@
+{
+  "name": "saturn-plugin-ctf",
+  "version": "0.2.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "./index.mjs",
+  "engines": {
+    "node": ">=26.0.0"
+  }
+}
