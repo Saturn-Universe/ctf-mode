@@ -125,6 +125,10 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['main.md'].includes('team_stop_member'));
   assert.ok(promptContents['main.md'].includes('ctf_export_writeup'));
   assert.ok(promptContents['main.md'].includes('assets/ctf-wiki-schema.md'));
+  assert.ok(promptContents['main.md'].includes('BEFORE calling `spawn_team`'));
+  assert.ok(promptContents['main.md'].includes('<available_skills>'));
+  assert.ok(promptContents['main.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
+  assert.ok(!promptContents['main.md'].includes('WSL2'));
   for (const ref of ['wiki-query@1', 'wiki-build@1', 'wiki-verify@1', 'wiki-dream@1']) {
     assert.ok(promptContents['main.md'].includes(ref), `main.md must reference ${ref}`);
   }
@@ -132,6 +136,14 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['worker.md'].includes('team_notify_parent'));
   assert.ok(promptContents['worker.md'].includes('team_steer_member'));
   assert.ok(promptContents['worker.md'].includes('skill(action="load"'));
+  assert.ok(promptContents['worker.md'].includes('TOOL_UNAVAILABLE'));
+  assert.ok(promptContents['worker.md'].includes('CHALLENGE_SCOPE_REQUIRED'));
+  assert.ok(promptContents['worker.md'].includes('BINARY_FILE'));
+  for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
+    assert.ok(promptContents['worker.md'].includes(tool), `worker.md must mention ${tool}`);
+  }
+  assert.ok(promptContents['worker.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
+  assert.ok(!promptContents['worker.md'].includes('WSL2'));
 });
 
 it('enforces role-level tool isolation for main and worker including run_process denial', () => {
@@ -193,9 +205,14 @@ it('enforces role-level tool isolation for main and worker including run_process
     'ctf_platform_instance',
     'shell',
     'sandbox_target_up',
+    'skill',
   ]) {
     assert.ok(!workerDenied.includes(kept), `worker must keep ${kept}`);
   }
+  const globalDenied = strings(read(sections, tools, 'denied_tools'));
+  assert.ok(!globalDenied.includes('skill'), 'global denied_tools must not deny skill');
+  assert.ok(!mainDenied.includes('skill'), 'main denied_tools must not deny skill');
+  assert.ok(!sections.get(`${MODE}.tools.roles.worker`)?.has('allowed_tools'), 'worker role must not set a restrictive allowed_tools whitelist');
 });
 
 it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consistently', async () => {
@@ -346,6 +363,30 @@ it('provides a valid assets/ctf-wiki-schema.md compatible with knowledge-wiki', 
       await rm(tmpWiki, { recursive: true, force: true });
     }
   }
+});
+
+it('bundles skills/ctf-reverse/SKILL.md with valid manifest, binary CLI discipline, and Linux/Docker fallback guidance', async () => {
+  const skillPath = path.join(repo, 'skills', 'ctf-reverse', 'SKILL.md');
+  const bytes = await readFile(skillPath);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  assert.ok(!text.includes('\0'), 'skills/ctf-reverse/SKILL.md contains NUL byte');
+  assert.ok(!text.includes('\r\n'), 'skills/ctf-reverse/SKILL.md must use LF line endings');
+  const fmMatch = /^---\n([\s\S]*?)\n---\n([\s\S]+)$/.exec(text);
+  assert.ok(fmMatch, 'skills/ctf-reverse/SKILL.md must contain YAML frontmatter and Markdown body');
+  const fm = fmMatch[1];
+  const body = fmMatch[2];
+  assert.match(fm, /^name:\s*ctf-reverse$/m);
+  assert.match(fm, /^description:\s*\S+/m);
+  assert.ok(body.trim().length > 0, 'skills/ctf-reverse/SKILL.md must have non-empty body');
+  assert.ok(body.includes('BINARY_FILE'), 'SKILL.md must warn against read_file BINARY_FILE');
+  for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
+    assert.ok(body.includes(tool), `SKILL.md must reference CLI tool ${tool}`);
+  }
+  assert.ok(
+    body.includes('Docker sandbox or a Linux environment with standard analysis toolchains'),
+    'SKILL.md must include generic Docker/Linux toolchain fallback guidance',
+  );
+  assert.ok(!body.includes('WSL2'), 'SKILL.md must not hardcode WSL2 as a fixed recommendation');
 });
 
 it('passes Saturn 0.1.2-dev.14 `saturn mode check` offline validation when checkout is present', async (t) => {

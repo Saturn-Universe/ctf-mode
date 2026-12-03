@@ -441,13 +441,33 @@ export default {
         throw fail('CHALLENGE_NOT_FOUND', 'Unknown challenge.');
       }
       const workSubpath = assignment?.workSubpath?.trim().replaceAll('\\', '/').replace(/\/+$/, '');
-      const assigned =
-        workSubpath &&
-        snapshot.challenges.find(
-          (item) => workSubpath === item.workSubpath || workSubpath.startsWith(item.workSubpath + '/'),
+      if (!workSubpath) {
+        throw fail(
+          'CHALLENGE_SCOPE_REQUIRED',
+          'Missing challenge scope: this worker has no bound workSubpath. Do not retry ledger or board calls; report findings directly or notify main to register the challenge (ctf_scan_workspace, ctf_platform_sync, or ctf_board_register) and spawn the worker with a matching workSubpath.',
         );
-      if (!assigned || (input !== undefined && assigned.id !== input))
-        throw fail('CHALLENGE_SCOPE_REQUIRED', 'The calling agent must be bound to the requested challenge.');
+      }
+      const assigned = snapshot.challenges.find(
+        (item) => workSubpath === item.workSubpath || workSubpath.startsWith(item.workSubpath + '/'),
+      );
+      if (!assigned) {
+        if (snapshot.challenges.length === 0) {
+          throw fail(
+            'CHALLENGE_SCOPE_REQUIRED',
+            `Unregistered challenge scope: the board has no registered challenges yet (worker workSubpath="${workSubpath}"). Do not retry ledger or board calls; notify main to run ctf_scan_workspace, ctf_platform_sync, or ctf_board_register for "${workSubpath}" before dispatching, or continue analysis and report findings directly.`,
+          );
+        }
+        throw fail(
+          'CHALLENGE_SCOPE_REQUIRED',
+          `Unregistered challenge scope: no registered challenge on the board matches worker workSubpath="${workSubpath}". Do not retry ledger or board calls; notify main to register "${workSubpath}" via ctf_board_register / ctf_scan_workspace or re-dispatch with a registered workSubpath.`,
+        );
+      }
+      if (input !== undefined && assigned.id !== input) {
+        throw fail(
+          'CHALLENGE_SCOPE_REQUIRED',
+          `Challenge scope mismatch: this worker is bound to challengeId="${assigned.id}" (workSubpath="${assigned.workSubpath}"), not "${input}". Omit challengeId or pass challengeId="${assigned.id}" instead of retrying with "${input}".`,
+        );
+      }
       return [assigned];
     }
 
@@ -532,8 +552,20 @@ export default {
                 if (value.effect === 'applied') void service.publish(session.sessionId);
                 return redact(value);
               } catch (error) {
+                if (
+                  error?.ctfDomainError === true &&
+                  typeof error.code === 'string' &&
+                  /^[A-Z0-9_]+$/u.test(error.code)
+                ) {
+                  return bad(fail(error.code, redact(error.message)));
+                }
                 return bad(
-                  fail(error.code ?? 'CTF_LEDGER_FAILED', 'Unable to access the requested challenge ledger.'),
+                  fail(
+                    typeof error?.code === 'string' && /^[A-Z0-9_]+$/u.test(error.code)
+                      ? error.code
+                      : 'CTF_LEDGER_FAILED',
+                    'Unable to access the requested challenge ledger.',
+                  ),
                 );
               }
             },

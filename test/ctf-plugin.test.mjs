@@ -96,7 +96,7 @@ function matchSubset(actual, expected, at = 'root') {
   assert.deepEqual(actual, expected, `Mismatch at ${at}`);
 }
 
-async function host(root, config = {}) {
+async function host(root, config = {}, options = {}) {
   const handlers = new Map();
   const secrets = [];
   const reportedStatuses = [];
@@ -122,14 +122,16 @@ async function host(root, config = {}) {
         lifecycleListeners.add(listener);
         return () => lifecycleListeners.delete(listener);
       },
-      resolveWorkspaceAssignment: async ({ agentSessionId }) => {
-        if (String(agentSessionId) === 'main') return { role: 'main' };
-        if (String(agentSessionId) === 'other') return { role: 'worker', workSubpath: 'task_02' };
-        return {
-          role: 'worker',
-          workSubpath: String(agentSessionId) === 'helper' ? 'task_01/module' : 'task_01',
-        };
-      },
+      resolveWorkspaceAssignment:
+        options.resolveWorkspaceAssignment ??
+        (async ({ agentSessionId }) => {
+          if (String(agentSessionId) === 'main') return { role: 'main' };
+          if (String(agentSessionId) === 'other') return { role: 'worker', workSubpath: 'task_02' };
+          return {
+            role: 'worker',
+            workSubpath: String(agentSessionId) === 'helper' ? 'task_01/module' : 'task_01',
+          };
+        }),
       registerTool: (definition, handler) => {
         handlers.set(definition.name, handler);
         return () => handlers.delete(definition.name);
@@ -2145,4 +2147,91 @@ it('ctf_export_writeup supports custom wiki_raw_dir, enforces role scope, and re
       error: { code: 'INVALID_PATH' },
     });
   }
+});
+
+it('returns actionable CHALLENGE_SCOPE_REQUIRED diagnostics for unbound, unregistered, and mismatched worker scopes', async () => {
+  const root = await workspace();
+  await mkdir(path.join(root, 'task_01'));
+  const secretToken = 'secret-scope-leak-999';
+  const a = await host(
+    root,
+    {},
+    {
+      resolveWorkspaceAssignment: async ({ agentSessionId }) => {
+        switch (String(agentSessionId)) {
+          case 'main':
+            return { role: 'main' };
+          case 'unbound':
+            return { role: 'worker' };
+          case 'unregistered':
+            return { role: 'worker', workSubpath: 'firmware_01' };
+          case 'worker':
+            return { role: 'worker', workSubpath: 'task_01' };
+          default:
+            return { role: 'worker', workSubpath: 'task_01' };
+        }
+      },
+    },
+  );
+  a.secrets.push(secretToken);
+
+  // 1. Worker without workSubpath: ledger and board tools return clear missing-scope guidance
+  for (const [tool, input] of [
+    ['record_fact', { category: 'asset', confidence: 'verified', summary: 'Found bin', evidence: 'fw.bin' }],
+    ['record_hypothesis', { title: 'SquashFS root', transition: 'Extract image', status: 'open' }],
+    ['query_ledger', {}],
+    ['board_status', {}],
+    ['board_update', { challengeId: 'task_01', status: 'running' }],
+  ]) {
+    const res = await a.call(tool, input, 'unbound');
+    matchSubset(res, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
+    assert.ok(
+      !res.error.message.includes('Unable to access the requested challenge ledger'),
+      `${tool} must not swallow domain error message`,
+    );
+    assert.match(res.error.message, /no bound workSubpath/i);
+    assert.match(res.error.message, /Do not retry/i);
+    assert.match(res.error.message, /ctf_board_register/);
+  }
+
+  // 2a. Worker with workSubpath before any challenge is registered on the board
+  const emptyBoardRes = await a.call('query_ledger', {}, 'unregistered');
+  matchSubset(emptyBoardRes, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
+  assert.match(emptyBoardRes.error.message, /no registered challenges yet/i);
+  assert.match(emptyBoardRes.error.message, /workSubpath="firmware_01"/);
+  assert.match(emptyBoardRes.error.message, /Do not retry/i);
+
+  // 2b. Register task_01, then verify unregistered workSubpath does not leak unrelated challenge IDs
+  payload(await a.call('scan_workspace'));
+  const nonMatchingRes = await a.call(
+    'record_fact',
+    { category: 'target', confidence: 'verified', summary: 'ELF', evidence: 'file out' },
+    'unregistered',
+  );
+  matchSubset(nonMatchingRes, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
+  assert.match(nonMatchingRes.error.message, /no registered challenge on the board matches worker workSubpath="firmware_01"/i);
+  assert.ok(!nonMatchingRes.error.message.includes('task_01'), 'must not leak unrelated challenge IDs');
+  assert.match(nonMatchingRes.error.message, /Do not retry/i);
+
+  // 3. Bound worker passing wrong challengeId gets exact bound challengeId guidance
+  const mismatchFact = await a.call(
+    'record_fact',
+    { challengeId: 'task_02', category: 'target', confidence: 'verified', summary: 'Check', evidence: 'ok' },
+    'worker',
+  );
+  matchSubset(mismatchFact, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
+  assert.match(mismatchFact.error.message, /bound to challengeId="task_01"/);
+  assert.match(mismatchFact.error.message, /workSubpath="task_01"/);
+  assert.match(mismatchFact.error.message, /Omit challengeId or pass challengeId="task_01"/);
+
+  // 4. Coordinator omitting challengeId preserves INVALID_INPUT message in ledger wrapper
+  const mainMissingId = await a.call('query_ledger', {}, 'main');
+  matchSubset(mainMissingId, { status: 'error', error: { code: 'INVALID_INPUT' } });
+  assert.equal(mainMissingId.error.message, 'Provide the challengeId for this ledger operation.');
+
+  // 5. Registered secret inside invalid challengeId is redacted in CHALLENGE_SCOPE_REQUIRED message
+  const secretMismatch = await a.call('query_ledger', { challengeId: `bad-${secretToken}` }, 'worker');
+  matchSubset(secretMismatch, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
+  assert.ok(!secretMismatch.error.message.includes(secretToken));
+  assert.ok(secretMismatch.error.message.includes('[REDACTED]'));
 });

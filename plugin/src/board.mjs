@@ -12,7 +12,9 @@ const transitions = {
 const descriptionNames = ['README.md', 'description.md', 'challenge.md', 'description.txt', 'README.txt'];
 
 export function fail(code, message) {
-  return Object.assign(new Error(message), { code });
+  const error = Object.assign(new Error(message), { code });
+  Object.defineProperty(error, 'ctfDomainError', { value: true });
+  return error;
 }
 
 export function safeSegment(segment) {

@@ -25,6 +25,9 @@ ctf-mode/
 │   └── src/                    # 看板、账本、平台适配、WebUI 与 writeup 脱敏导出
 ├── assets/
 │   └── ctf-wiki-schema.md      # CTF 领域 Knowledge Wiki SCHEMA 模板
+├── skills/
+│   └── ctf-reverse/
+│       └── SKILL.md            # 内置逆向与固件分析技能（禁用 read_file 读二进制 + 宿主机降级引导）
 └── test/
     ├── ctf-plugin.test.mjs     # 插件单测（含 ctf_export_writeup 脱敏与防穿越）
     └── mode-config.test.mjs    # Mode Bundle v1、工具隔离与 schema 校验
@@ -60,6 +63,8 @@ saturn mode install . --force
 # 3. 启动 CTF Mode
 saturn --mode ctf@1
 ```
+
+> **运行固件 / Pwn / 逆向题环境建议**：`ctf@1` 默认要求 Docker 隔离沙箱（`saturn-sandbox` 提供 `file`、`strings`、`hexdump`、`binwalk`、`unsquashfs`、`readelf`、`objdump`、`qemu-*` 等 Linux 工具链）。若在无 Docker 的宿主机（如 Windows）降级执行，将缺少上述 Linux 工具链；处理嵌入式固件或 ELF 类题目时，建议在 **Docker 沙箱或具备常规分析工具链的 Linux 环境（如 Docker 容器、Linux 主机/虚拟机等）** 中运行。
 
 ## 可选配置覆写（`$SATURN_HOME/config.toml`）
 
