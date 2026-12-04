@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { createServer, request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest, Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, it } from 'node:test';
@@ -100,6 +100,7 @@ async function host(root, config = {}, options = {}) {
   const handlers = new Map();
   const secrets = [];
   const reportedStatuses = [];
+  const boardReady = Promise.withResolvers();
   const syncWorkspaceSubpathsCalls = [];
   const lifecycleListeners = new Set();
   const dispose = [];
@@ -112,7 +113,10 @@ async function host(root, config = {}, options = {}) {
       logger,
       registerSecret: (value) => secrets.push(value),
       redactValue: (value) => redactExportValue(value, secrets),
-      reportStatus: (status) => reportedStatuses.push(status),
+      reportStatus: (status) => {
+        reportedStatuses.push(status);
+        if (status?.boardUrl) boardReady.resolve(status.boardUrl);
+      },
       syncWorkspaceSubpaths: async (_ctx, subpaths) => {
         syncWorkspaceSubpathsCalls.push([...subpaths]);
         return { synced: [...subpaths], skipped: [], partial: false };
@@ -151,6 +155,7 @@ async function host(root, config = {}, options = {}) {
     stop,
     secrets,
     reportedStatuses,
+    boardReady: boardReady.promise,
     syncWorkspaceSubpathsCalls,
     handlers,
     async emitWorkerLifecycle(event) {
@@ -1186,12 +1191,59 @@ it('enforces remote instance lease quota, idempotent start, cooldown, TTL expiry
   assert.equal(payload(await c.call('board_status')).settings.perChallengeWallTimeMs, undefined);
 });
 
+it('finishes setup while the board listener is pending and shares it with its first reader', { timeout: 5000 }, async (t) => {
+  const bind = Promise.withResolvers();
+  const listen = Server.prototype.listen;
+  const delayed = t.mock.method(Server.prototype, 'listen', function (...args) {
+    void bind.promise.then(() => listen.apply(this, args));
+    return this;
+  });
+  const root = await workspace();
+  try {
+    const a = await host(root, { board_port: 0 });
+    assert.deepEqual(a.reportedStatuses, [{ boardPending: true }]);
+    const first = a.call('board_status');
+    assert.equal(delayed.mock.callCount(), 1);
+    bind.resolve();
+    assert.equal(payload(await first).url, await a.boardReady);
+  } finally {
+    bind.resolve();
+  }
+});
+
+it('closes an in-flight listener on disposal without publishing its URL', async (t) => {
+  const bind = Promise.withResolvers();
+  const listen = Server.prototype.listen;
+  const delayed = t.mock.method(Server.prototype, 'listen', function (...args) {
+    void bind.promise.then(() => listen.apply(this, args));
+    return this;
+  });
+  const a = await host(await workspace());
+  const stopped = a.stop();
+  bind.resolve();
+  await stopped;
+  assert.deepEqual(a.reportedStatuses, [{ boardPending: true }, undefined]);
+  assert.ok(delayed.mock.calls.every(({ this: server }) => !server.listening));
+});
+
+it('completes setup when the board listener fails and clears its pending status', async (t) => {
+  const root = await workspace();
+  t.mock.method(Server.prototype, 'listen', function () {
+    queueMicrotask(() => this.emit('error', new Error('test bind failure')));
+    return this;
+  });
+  const a = await host(root);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(a.reportedStatuses, [{ boardPending: true }, undefined]);
+  await a.stop();
+});
+
 it('auto-starts the board WebUI without ctf_board_init and falls back on EADDRINUSE', async () => {
   const root = await workspace();
   await mkdir(path.join(root, 'task_01'));
 
   const a = await host(root);
-  const reportedUrl = a.reportedStatuses.at(-1)?.boardUrl;
+  const reportedUrl = await a.boardReady;
   assert.match(reportedUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
   const landing = await fetch(reportedUrl);
   assert.equal(landing.status, 200);
@@ -1211,7 +1263,7 @@ it('auto-starts the board WebUI without ctf_board_init and falls back on EADDRIN
   const occupiedPort = blocker.address().port;
 
   const b = await host(root, { board_port: occupiedPort });
-  const fallbackUrl = b.reportedStatuses.at(-1)?.boardUrl;
+  const fallbackUrl = await b.boardReady;
   assert.match(fallbackUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.notEqual(new URL(fallbackUrl).port, String(occupiedPort));
   assert.equal((await fetch(fallbackUrl + '/api/board')).status, 200);
@@ -1242,7 +1294,7 @@ it('enforces board_token auth with Bearer/query/Cookie, allows board_public_host
   });
 
   const a = await host(root, { board_token: token, board_public_host: publicHost });
-  const boardUrl = a.reportedStatuses.at(-1)?.boardUrl;
+  const boardUrl = await a.boardReady;
   assert.match(boardUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.ok(a.secrets.includes(token));
   assert.ok(!boardUrl.includes(token));
