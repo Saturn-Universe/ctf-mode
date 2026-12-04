@@ -83,13 +83,14 @@ const modeText = await readFile(path.join(repo, 'mode.toml'), 'utf8');
 const sections = parseSections(modeText);
 const MODE = 'modes."ctf@1"';
 
-it('declares Mode Bundle v1 metadata targeting Saturn >= 0.1.2-dev.14', () => {
+it('declares Mode Bundle v1 metadata targeting Saturn >= 0.1.3-dev.2', () => {
   assert.equal(num(read(sections, 'bundle', 'schema_version')), 1);
   assert.equal(strip(read(sections, 'bundle', 'name')), 'ctf-mode');
-  assert.equal(strip(read(sections, 'bundle', 'version')), '0.2.0');
-  assert.equal(strip(read(sections, 'bundle', 'min_saturn_version')), '0.1.2-dev.14');
+  assert.equal(strip(read(sections, 'bundle', 'version')), '0.3.0');
+  assert.equal(strip(read(sections, 'bundle', 'min_saturn_version')), '0.1.3-dev.2');
   assert.equal(strip(read(sections, 'bundle', 'license')), 'AGPL-3.0-only');
   assert.equal(strip(read(sections, 'bundle', 'homepage')), 'https://github.com/Saturn-Universe/ctf-mode');
+  assert.equal(flag(read(sections, MODE, 'remote_write')), false);
 });
 
 it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynamic stop-loss + wiki loop', async () => {
@@ -126,6 +127,8 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['main.md'].includes('ctf_export_writeup'));
   assert.ok(promptContents['main.md'].includes('assets/ctf-wiki-schema.md'));
   assert.ok(promptContents['main.md'].includes('BEFORE calling `spawn_team`'));
+  assert.ok(promptContents['main.md'].includes('SANDBOX_CONFIG_INVALID'));
+  assert.ok(promptContents['main.md'].includes('web_fetch'));
   assert.ok(promptContents['main.md'].includes('<available_skills>'));
   assert.ok(promptContents['main.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
   assert.ok(!promptContents['main.md'].includes('WSL2'));
@@ -138,6 +141,9 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['worker.md'].includes('skill(action="load"'));
   assert.ok(promptContents['worker.md'].includes('TOOL_UNAVAILABLE'));
   assert.ok(promptContents['worker.md'].includes('CHALLENGE_SCOPE_REQUIRED'));
+  assert.ok(promptContents['worker.md'].includes('list_dir(".")'));
+  assert.ok(promptContents['worker.md'].includes('wait_ms'));
+  assert.ok(promptContents['worker.md'].includes('timeout_ms'));
   assert.ok(promptContents['worker.md'].includes('BINARY_FILE'));
   for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
     assert.ok(promptContents['worker.md'].includes(tool), `worker.md must mention ${tool}`);
@@ -245,12 +251,15 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   assert.equal(num(read(sections, limits, 'request_total_timeout_ms')), 600000);
   assert.equal(num(read(sections, limits, 'tool_timeout_ms')), 1800000);
   assert.equal(num(read(sections, limits, 'shell_timeout_ms')), 300000);
+  assert.equal(num(read(sections, limits, 'max_parallel_tools')), 4);
 
   const retry = `${MODE}.retry`;
-  assert.equal(num(read(sections, retry, 'model_max_attempts_per_call')), 5);
+  assert.equal(num(read(sections, retry, 'model_max_attempts_per_call')), 10);
   assert.equal(num(read(sections, retry, 'tool_max_attempts_per_call')), 1);
-  assert.equal(num(read(sections, retry, 'base_delay_ms')), 2000);
-  assert.equal(num(read(sections, retry, 'max_delay_ms')), 20000);
+  assert.equal(num(read(sections, retry, 'base_delay_ms')), 3000);
+  assert.equal(num(read(sections, retry, 'max_delay_ms')), 30000);
+  assert.equal(num(read(sections, retry, 'transport_base_delay_ms')), 2000);
+  assert.equal(num(read(sections, retry, 'transport_max_delay_ms')), 30000);
 
   const compaction = `${MODE}.compaction`;
   assert.equal(flag(read(sections, compaction, 'enabled')), true);
@@ -389,7 +398,7 @@ it('bundles skills/ctf-reverse/SKILL.md with valid manifest, binary CLI discipli
   assert.ok(!body.includes('WSL2'), 'SKILL.md must not hardcode WSL2 as a fixed recommendation');
 });
 
-it('passes Saturn 0.1.2-dev.14 `saturn mode check` offline validation when checkout is present', async (t) => {
+it('passes Saturn >= 0.1.3-dev.2 `saturn mode check` offline validation when checkout or global CLI is present', async (t) => {
   const candidates = [
     process.env.SATURN_ROOT,
     'F:\\Saturn-mode-bundle-v1',
@@ -406,13 +415,27 @@ it('passes Saturn 0.1.2-dev.14 `saturn mode check` offline validation when check
     ]);
     if (!hasBoth[0] || !hasBoth[1]) continue;
     const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
-    if (typeof pkg.version === 'string' && !pkg.version.endsWith('-dev.10') && !pkg.version.endsWith('-dev.9')) {
+    if (typeof pkg.version === 'string' && !pkg.version.startsWith('0.1.2')) {
       cliEntry = distCli;
       break;
     }
   }
+  if (!cliEntry && process.env.APPDATA) {
+    const globalCli = path.join(
+      process.env.APPDATA,
+      'npm',
+      'node_modules',
+      '@saturn-universe',
+      'cli',
+      'dist',
+      'index.js',
+    );
+    if (await access(globalCli).then(() => true).catch(() => false)) {
+      cliEntry = globalCli;
+    }
+  }
   if (!cliEntry) {
-    t.skip('Saturn >= 0.1.2-dev.14 CLI build not found');
+    t.skip('Saturn >= 0.1.3-dev.2 CLI build not found');
     return;
   }
 

@@ -685,7 +685,8 @@ export function createLedgerController({
             confidence: {
               type: 'string',
               enum: ['verified', 'inferred'],
-              description: 'Whether this fact is empirically verified or inferred.',
+              description:
+                'Fact confidence. Allowed values: "verified" (requires non-empty evidence) or "inferred" (do NOT pass high/medium/low).',
             },
             author_role: {
               type: 'string',
@@ -813,7 +814,7 @@ export function createLedgerController({
             status: {
               type: 'string',
               enum: ['open', 'testing', 'verified', 'falsified'],
-              description: 'Lifecycle status of the hypothesis.',
+              description: 'Lifecycle status of the hypothesis. Allowed values: open, testing, verified, falsified.',
             },
             outcome: {
               type: 'string',

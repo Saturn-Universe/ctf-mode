@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createLedgerController } from './src/ledger.mjs';
 import {
   atomicWrite,
+  checkedDirectory,
   checkFile,
   createBoard,
   fail,
@@ -188,10 +189,10 @@ function matchesScopeFilters(item, categorySet, idSet) {
 
 export default {
   id: 'ctf',
-  version: '0.2.0',
+  version: '0.3.0',
   kind: 'saturn-registrar',
   apiVersion: 1,
-  sdkVersion: '0.1.2-dev.14',
+  sdkVersion: '0.1.3-dev.2',
   async setup(api, config = {}) {
     const { boardToken, boardPublicHost, ...boardSettings } = settingsFor(config);
     if (boardToken) api.registerSecret?.(boardToken);
@@ -630,7 +631,7 @@ export default {
     );
     register(
       'ctf_board_register',
-      'Register external/CLI challenges onto the tracking board so board tools and per-challenge ledgers work without ctf_platform_sync.',
+      'Register external/CLI challenges onto the tracking board and ensure each workSubpath directory exists inside the workspace so spawn_team and per-challenge ledgers work without ctf_platform_sync.',
       schema(
         {
           challenges: {
@@ -646,7 +647,11 @@ export default {
                 points: count,
                 description: { type: 'string', minLength: 1, maxLength: 32768 },
                 hasContainer: { type: 'boolean' },
-                status: { type: 'string', enum: STATUSES },
+                status: {
+                  type: 'string',
+                  enum: STATUSES,
+                  description: 'Initial challenge status. Allowed values: queued, running, solved, blocked.',
+                },
               },
               ['id', 'title', 'workSubpath'],
             ),
@@ -658,6 +663,7 @@ export default {
       async (input, _context, session) => {
         const items = [];
         const seen = new Set();
+        const dirRoot = session.board.root;
         for (const raw of input.challenges) {
           const id = safeSegment(String(raw.id ?? '').trim());
           if (seen.has(id)) throw fail('INVALID_INPUT', `Duplicate challenge id: ${id}`);
@@ -676,7 +682,9 @@ export default {
           ) {
             throw fail('INVALID_PATH', `Invalid workSubpath for challenge "${id}".`);
           }
-          for (const seg of subpath.split('/')) safeSegment(seg);
+          const segments = subpath.split('/');
+          for (const seg of segments) safeSegment(seg);
+          await checkedDirectory(dirRoot, segments, true);
           items.push({
             id,
             title,
@@ -711,7 +719,11 @@ export default {
       schema({
         challengeId,
         category: string,
-        status: { type: 'string', enum: STATUSES },
+        status: {
+          type: 'string',
+          enum: STATUSES,
+          description: 'Optional status filter. Allowed values: queued, running, solved, blocked.',
+        },
         compact: { type: 'boolean' },
       }),
       'read',
@@ -777,7 +789,11 @@ export default {
         {
           challengeId,
           title: string,
-          status: { type: 'string', enum: STATUSES },
+          status: {
+            type: 'string',
+            enum: STATUSES,
+            description: 'Challenge board status. Allowed values: queued, running, solved, blocked.',
+          },
           category: string,
           points: count,
           worker: string,

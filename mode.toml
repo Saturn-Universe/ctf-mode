@@ -1,8 +1,8 @@
 [bundle]
 schema_version = 1
 name = "ctf-mode"
-version = "0.2.0"
-min_saturn_version = "0.1.2-dev.14"
+version = "0.3.0"
+min_saturn_version = "0.1.3-dev.2"
 license = "AGPL-3.0-only"
 homepage = "https://github.com/Saturn-Universe/ctf-mode"
 description = "Multi-challenge parallel CTF orchestration bundle with role tool isolation, dynamic stop-loss, and automatic Knowledge Wiki reinforcement."
@@ -10,6 +10,7 @@ description = "Multi-challenge parallel CTF orchestration bundle with role tool 
 [modes."ctf@1"]
 display_name = "多题并行编排模式"
 description = "多题并行解题编排模式（Docker 隔离沙箱、角色级工具硬隔离、动态止损、本地看板进度、分题账本、平台联动与 Knowledge Wiki 自我强化闭环）"
+remote_write = false
 
 [modes."ctf@1".prompts]
 instructions_file = "./prompts/instructions.md"
@@ -85,12 +86,15 @@ stream_idle_timeout_ms = 600000
 request_total_timeout_ms = 600000
 tool_timeout_ms = 1800000
 shell_timeout_ms = 300000
+max_parallel_tools = 4
 
 [modes."ctf@1".retry]
-model_max_attempts_per_call = 5
+model_max_attempts_per_call = 10
 tool_max_attempts_per_call = 1
-base_delay_ms = 2000
-max_delay_ms = 20000
+base_delay_ms = 3000
+max_delay_ms = 30000
+transport_base_delay_ms = 2000
+transport_max_delay_ms = 30000
 
 [modes."ctf@1".compaction]
 enabled = true

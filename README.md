@@ -8,7 +8,7 @@
 
 # Saturn CTF Mode Bundle (`ctf-mode`)
 
-独立的 Saturn **Mode Bundle v1**（`ctf@1`），适配 Saturn `>= 0.1.2-dev.14`。内置多题并行编排、角色级工具硬隔离、动态止损与断点续派、实时 WebUI 看板、CTFd / GZCTF / CTF Plus 平台联动、分题证据账本，以及与 `knowledge-wiki` 的全自动、零人工介入跨 Mode 自我强化闭环。
+独立的 Saturn **Mode Bundle v1**（`ctf@1`），适配 Saturn `>= 0.1.3-dev.2`（推荐 `>= 0.1.3-dev.6`）。内置多题并行编排、角色级工具硬隔离、动态止损与断点续派、实时 WebUI 看板、CTFd / GZCTF / CTF Plus 平台联动、分题证据账本，以及与 `knowledge-wiki` 的全自动、零人工介入跨 Mode 自我强化闭环。
 
 ## 目录结构
 
@@ -20,17 +20,21 @@ ctf-mode/
 │   ├── main.md                 # Coordinator 策略（动态干预决策树 + Wiki 闭环编排）
 │   └── worker.md               # Depth-1/Depth-2 Worker 执行纪律与按需检索
 ├── plugin/
-│   ├── package.json            # saturn-plugin-ctf v0.2.0 (AGPL-3.0-only)
+│   ├── package.json            # saturn-plugin-ctf v0.3.0 (AGPL-3.0-only)
 │   ├── index.mjs               # CTF 插件入口（含 ctf_export_writeup）
 │   └── src/                    # 看板、账本、平台适配、WebUI 与 writeup 脱敏导出
 ├── assets/
-│   └── ctf-wiki-schema.md      # CTF 领域 Knowledge Wiki SCHEMA 模板
+│   ├── ctf-wiki-schema.md      # CTF 领域 Knowledge Wiki SCHEMA 模板
+│   └── vuln-wiki-schema.md     # CVE + CTF 通用漏洞安全知识库 SCHEMA（ctf-wiki-schema 严格超集）
+├── scripts/
+│   └── prepare-wiki-corpus.mjs # 多源 CVE/PoC 与 CTF/WP 语料清洗、脱敏与并行分片脚本
 ├── skills/
 │   └── ctf-reverse/
 │       └── SKILL.md            # 内置逆向与固件分析技能（禁用 read_file 读二进制 + 宿主机降级引导）
 └── test/
     ├── ctf-plugin.test.mjs     # 插件单测（含 ctf_export_writeup 脱敏与防穿越）
-    └── mode-config.test.mjs    # Mode Bundle v1、工具隔离与 schema 校验
+    ├── mode-config.test.mjs    # Mode Bundle v1、工具隔离与 schema 校验
+    └── wiki-corpus.test.mjs    # 通用漏洞 Wiki Schema 与语料预处理脚本端到端测试
 ```
 
 ## 核心特性
@@ -42,25 +46,28 @@ ctf-mode/
 2. **动态干预与止损**：
    - `team_steer_member` 针对连续卡点、偏离方向或跨题线索定向纠偏；
    - `team_stop_member` 及时释放低效/无解槽位并立刻回收远程靶机（`ctf_platform_instance(action="stop")`），保留账本进度后按需重派或补位新题。
-3. **运行时调优与推理分层**：
+3. **运行时调优、传输退避与推理分层**：
    - `main_effort = "medium"`、`worker_effort = "high"`；
-   - `model_timeout_ms = 600000`、`tool_timeout_ms = 1800000`、`shell_timeout_ms = 300000`、`retry`（5 次模型退避 / 1 次工具调用）与 `compaction`（`threshold_ratio = 0.72`）。
+   - `model_timeout_ms = 600000`、`tool_timeout_ms = 1800000`、`shell_timeout_ms = 300000`、`max_parallel_tools = 4`；
+   - `retry`（10 次模型退避 / 1 次工具调用 + `base_delay_ms = 3000` / `max_delay_ms = 30000` + `transport_base_delay_ms = 2000` / `transport_max_delay_ms = 30000` 传输级退避与 Coordinator 暂停续跑）与 `compaction`（`threshold_ratio = 0.72`）；
+   - `remote_write = false`（远程网关协同默认只读，按需在服务端 `config.toml` 显式放开）。
 
 ## 校验与安装
 
-确保已安装 Saturn `>= 0.1.2-dev.14`：
+确保已安装 Saturn `>= 0.1.3-dev.2`（推荐 `>= 0.1.3-dev.6`）：
 
 ```bash
-# 1. 离线校验 Mode Bundle v1 清单、外置提示词、插件入口与工具配置
-saturn mode check .
+# 方式 A：直接从 GitHub 安装（Saturn >= 0.1.2-dev.15）
+saturn mode install https://github.com/Saturn-Universe/ctf-mode
 
-# 2. 安装到 $SATURN_HOME/modes/ctf-mode
+# 方式 B：本地开发目录校验并安装到 $SATURN_HOME/modes/ctf-mode
+saturn mode check .
 saturn mode install .
 
 # 如已存在旧版本，使用 --force 覆盖安装
 saturn mode install . --force
 
-# 3. 启动 CTF Mode
+# 启动 CTF Mode
 saturn --mode ctf@1
 ```
 
@@ -68,9 +75,21 @@ saturn --mode ctf@1
 
 ## 可选配置覆写（`$SATURN_HOME/config.toml`）
 
-可在用户级 `$SATURN_HOME/config.toml` 中按需覆写插件或运行参数：
+可在用户级 `$SATURN_HOME/config.toml` 中按需覆写插件、并发规模或远程协同参数（Saturn `>= 0.1.3-dev.1` 已取消团队并发与容器数固定上限，扩大并发时请保持 `max_active_depth1`、`max_active_challenges`、`max_concurrent_containers` 同步调大）：
 
 ```toml
+[modes."ctf@1"]
+# 战队远程协同需要允许远程成员 /steer 或审批时再显式开启
+remote_write = false
+
+[modes."ctf@1".team]
+default_concurrency = 3
+max_concurrency = 5
+max_active_depth1 = 3
+
+[modes."ctf@1".sandbox]
+max_concurrent_containers = 6
+
 [modes."ctf@1".plugins.ctf.config]
 max_active_challenges = 3
 max_helpers_per_challenge = 2
@@ -97,24 +116,45 @@ wiki_raw_dir = ".saturn-wiki/raw/ctf"
 ```toml
 [modes."wiki-build@1".plugins."knowledge-wiki".config]
 redactPatterns = [
-  '(?i)\b(?:flag|ctf|[a-z0-9]{1,12}ctf|datacon|saturn)\{[^{}\r\n]{1,256}\}',
-  '\b[A-Z][A-Z0-9_-]{1,23}\{[^\s{};"''<>]{4,160}\}',
+  '(?i:\b(?:flag|ctf|[a-z0-9]{1,12}ctf|datacon|saturn)\{[^{}\r\n]{1,256}\})',
+  '''\b[A-Z][A-Z0-9_-]{1,23}\{[^\s{};"'<>]{4,160}\}''',
   '\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}:\d{1,5}\b',
 ]
 
 [modes."wiki-verify@1".plugins."knowledge-wiki".config]
 redactPatterns = [
-  '(?i)\b(?:flag|ctf|[a-z0-9]{1,12}ctf|datacon|saturn)\{[^{}\r\n]{1,256}\}',
-  '\b[A-Z][A-Z0-9_-]{1,23}\{[^\s{};"''<>]{4,160}\}',
+  '(?i:\b(?:flag|ctf|[a-z0-9]{1,12}ctf|datacon|saturn)\{[^{}\r\n]{1,256}\})',
+  '''\b[A-Z][A-Z0-9_-]{1,23}\{[^\s{};"'<>]{4,160}\}''',
   '\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}:\d{1,5}\b',
 ]
 
 [modes."wiki-dream@1".plugins."knowledge-wiki".config]
 redactPatterns = [
-  '(?i)\b(?:flag|ctf|[a-z0-9]{1,12}ctf|datacon|saturn)\{[^{}\r\n]{1,256}\}',
-  '\b[A-Z][A-Z0-9_-]{1,23}\{[^\s{};"''<>]{4,160}\}',
+  '(?i:\b(?:flag|ctf|[a-z0-9]{1,12}ctf|datacon|saturn)\{[^{}\r\n]{1,256}\})',
+  '''\b[A-Z][A-Z0-9_-]{1,23}\{[^\s{};"'<>]{4,160}\}''',
   '\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}:\d{1,5}\b',
 ]
+```
+
+## 离线批量预建漏洞安全知识库（CVE + CTF）
+
+如需预先将 Vulhub、Nuclei Templates、Google Security Research、ExploitDB 或历年 CTF+WP 仓库导入共享的知识库（同时服务 `ctf@1` 与后续漏洞/渗透/审计 Mode），可使用本仓库提供的通用安全 Schema [assets/vuln-wiki-schema.md](assets/vuln-wiki-schema.md)（严格兼容 `ctf-wiki-schema.md`）与语料清洗分片脚本 [scripts/prepare-wiki-corpus.mjs](scripts/prepare-wiki-corpus.mjs)：
+
+```bash
+# 1. 清洗、脱敏并按实体生成并行批次映射（默认写入 .saturn-wiki/raw/ 与 .saturn-wiki/_intake/）
+node scripts/prepare-wiki-corpus.mjs \
+  --source /path/to/vulhub:vulhub:primary \
+  --source /path/to/nuclei-templates/http/cves:nuclei:primary \
+  --source /path/to/google-ctf:ctf:primary \
+  --since 2023 \
+  --out ./.saturn-wiki
+
+# 2. 用通用漏洞安全 Schema 初始化 Knowledge Wiki
+node "${SATURN_HOME:-$HOME/.saturn}/modes/knowledge-wiki/plugin/index.mjs" wiki_init \
+  '{"schemaTemplatePath":"./assets/vuln-wiki-schema.md","initGit":true}'
+
+# 3. 启动 wiki-build@1 并让 Coordinator 读取 .saturn-wiki/_intake/batches-input.json 发起多路并行建库
+saturn --mode wiki-build@1
 ```
 
 ## 本地测试
@@ -122,7 +162,7 @@ redactPatterns = [
 需要 Node.js `>= 26.0.0`（与 Saturn 宿主运行环境一致），无需安装额外 npm 依赖：
 
 ```bash
-node --test test/ctf-plugin.test.mjs test/mode-config.test.mjs
+node --test test/ctf-plugin.test.mjs test/mode-config.test.mjs test/wiki-corpus.test.mjs
 ```
 
-设置 `SATURN_ROOT=/path/to/Saturn` 可联动 Saturn `>= 0.1.2-dev.14` CLI 运行 `mode check` 离线校验。
+已安装全局 `saturn` CLI（`>= 0.1.3-dev.2`）或设置 `SATURN_ROOT=/path/to/Saturn` 时，测试会自动联动运行 `saturn mode check` 离线校验。
