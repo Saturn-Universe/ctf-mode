@@ -28,9 +28,6 @@ ctf-mode/
 │   └── vuln-wiki-schema.md     # CVE + CTF 通用漏洞安全知识库 SCHEMA（ctf-wiki-schema 严格超集）
 ├── scripts/
 │   └── prepare-wiki-corpus.mjs # 多源 CVE/PoC 与 CTF/WP 语料清洗、脱敏与并行分片脚本
-├── skills/
-│   └── ctf-reverse/
-│       └── SKILL.md            # 内置逆向与固件分析技能（禁用 read_file 读二进制 + 宿主机降级引导）
 └── test/
     ├── ctf-plugin.test.mjs     # 插件单测（含 ctf_export_writeup 脱敏与防穿越）
     ├── mode-config.test.mjs    # Mode Bundle v1、工具隔离与 schema 校验

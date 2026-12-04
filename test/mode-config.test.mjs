@@ -374,28 +374,8 @@ it('provides a valid assets/ctf-wiki-schema.md compatible with knowledge-wiki', 
   }
 });
 
-it('bundles skills/ctf-reverse/SKILL.md with valid manifest, binary CLI discipline, and Linux/Docker fallback guidance', async () => {
-  const skillPath = path.join(repo, 'skills', 'ctf-reverse', 'SKILL.md');
-  const bytes = await readFile(skillPath);
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  assert.ok(!text.includes('\0'), 'skills/ctf-reverse/SKILL.md contains NUL byte');
-  assert.ok(!text.includes('\r\n'), 'skills/ctf-reverse/SKILL.md must use LF line endings');
-  const fmMatch = /^---\n([\s\S]*?)\n---\n([\s\S]+)$/.exec(text);
-  assert.ok(fmMatch, 'skills/ctf-reverse/SKILL.md must contain YAML frontmatter and Markdown body');
-  const fm = fmMatch[1];
-  const body = fmMatch[2];
-  assert.match(fm, /^name:\s*ctf-reverse$/m);
-  assert.match(fm, /^description:\s*\S+/m);
-  assert.ok(body.trim().length > 0, 'skills/ctf-reverse/SKILL.md must have non-empty body');
-  assert.ok(body.includes('BINARY_FILE'), 'SKILL.md must warn against read_file BINARY_FILE');
-  for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
-    assert.ok(body.includes(tool), `SKILL.md must reference CLI tool ${tool}`);
-  }
-  assert.ok(
-    body.includes('Docker sandbox or a Linux environment with standard analysis toolchains'),
-    'SKILL.md must include generic Docker/Linux toolchain fallback guidance',
-  );
-  assert.ok(!body.includes('WSL2'), 'SKILL.md must not hardcode WSL2 as a fixed recommendation');
+it('does not bundle built-in skills so user-installed domain skills are never shadowed', async () => {
+  await assert.rejects(access(path.join(repo, 'skills')), { code: 'ENOENT' });
 });
 
 it('passes Saturn >= 0.1.3-dev.2 `saturn mode check` offline validation when checkout or global CLI is present', async (t) => {
