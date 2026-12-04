@@ -413,13 +413,16 @@ export default {
       ...(boardPublicHost ? { boardPublicHost } : {}),
     });
 
+    let disposed = false;
     async function ensureBoardStarted({ failOnError = false } = {}) {
       try {
         const url = await service.start();
-        api.reportStatus?.({ boardUrl: url });
+        if (!disposed) api.reportStatus?.({ boardUrl: url });
         return url;
       } catch (error) {
+        if (!disposed) api.reportStatus?.(undefined);
         if (failOnError) throw error;
+        if (disposed) return;
         api.logger.error(
           {
             code: 'CTF_BOARD_START_FAILED',
@@ -1583,9 +1586,8 @@ export default {
       }
     });
 
-    await ensureBoardStarted({ failOnError: false });
-
     api.onDispose(async () => {
+      disposed = true;
       api.reportStatus?.(undefined);
       await service.dispose();
       await Promise.allSettled([...sessionPlatformQueues.values(), ...leasePoolQueues.values()]);
@@ -1604,5 +1606,8 @@ export default {
       sessions.clear();
       pendingSessions.clear();
     });
+
+    api.reportStatus?.({ boardPending: true });
+    void ensureBoardStarted();
   },
 };
