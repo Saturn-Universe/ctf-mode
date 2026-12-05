@@ -156,14 +156,22 @@ function applyRecord(state, record) {
 }
 
 function formatFactLine(fact) {
-  const parts = [`- [${escapeField(fact.id)}] (${escapeField(fact.category)}) ${escapeField(fact.summary)}`];
+  const author =
+    typeof fact.authorRole === 'string' && fact.authorRole.trim() && fact.authorRole !== 'unknown'
+      ? ` by ${escapeField(fact.authorRole)}`
+      : '';
+  const parts = [`- [${escapeField(fact.id)}${author}] (${escapeField(fact.category)}) ${escapeField(fact.summary)}`];
   if (fact.evidence) parts.push(`evidence: ${escapeField(fact.evidence)}`);
   return parts.join(' | ');
 }
 
 function formatHypothesisLine(hypothesis) {
+  const author =
+    typeof hypothesis.authorRole === 'string' && hypothesis.authorRole.trim() && hypothesis.authorRole !== 'unknown'
+      ? ` by ${escapeField(hypothesis.authorRole)}`
+      : '';
   const parts = [
-    `- [${escapeField(hypothesis.id)}] (${escapeField(hypothesis.status)}) ${escapeField(hypothesis.title)}`,
+    `- [${escapeField(hypothesis.id)}${author}] (${escapeField(hypothesis.status)}) ${escapeField(hypothesis.title)}`,
     `transition: ${escapeField(hypothesis.transition)}`,
   ];
   if (hypothesis.outcome) parts.push(`outcome: ${escapeField(hypothesis.outcome)}`);
@@ -175,19 +183,22 @@ function formatSkillLine(record) {
   return `- ${escapeField(record.skill)} (unlocked by ${escapeField(record.authorRole)})`;
 }
 
-function composeLedgerXml(sections, truncated) {
-  const lines = ['<security_fact_ledger>'];
+function composeLedgerXml(sections, truncated, options = {}) {
+  const tagName = options.tagName || 'security_fact_ledger';
+  const attrs = options.attrs ? ` ${options.attrs}` : '';
+  const truncationNote = options.truncationNote || TRUNCATION_NOTE;
+  const lines = [`<${tagName}${attrs}>`];
   for (const section of sections) {
     if (!section.items.length) continue;
     lines.push(section.header);
     for (const item of section.items) lines.push(item);
   }
-  if (truncated) lines.push(TRUNCATION_NOTE);
-  lines.push('</security_fact_ledger>');
+  if (truncated) lines.push(truncationNote);
+  lines.push(`</${tagName}>`);
   return lines.join('\n');
 }
 
-export function renderLedgerXml(state, maxBytes = DEFAULT_LEDGER_MAX_BYTES) {
+export function renderLedgerXml(state, maxBytes = DEFAULT_LEDGER_MAX_BYTES, options = {}) {
   const facts = [...state.facts.values()];
   const hypotheses = [...state.hypotheses.values()];
   const unlockedSkills = [...state.unlockedSkills.values()];
@@ -195,6 +206,12 @@ export function renderLedgerXml(state, maxBytes = DEFAULT_LEDGER_MAX_BYTES) {
   if (facts.length === 0 && hypotheses.length === 0 && unlockedSkills.length === 0) {
     return '';
   }
+
+  const tagName = options.tagName || 'security_fact_ledger';
+  const queryToolName = options.queryToolName || 'security_query_ledger';
+  const attrs = options.challengeId ? `challenge="${escapeField(options.challengeId)}"` : '';
+  const truncationNote = `Note: Older or lower-priority entries were truncated to fit ledger_max_bytes. Call ${queryToolName} for the complete ledger.`;
+  const composeOpts = { tagName, attrs, truncationNote };
 
   const verifiedFacts = facts.filter((f) => f.confidence === 'verified').map(formatFactLine);
   const inferredFacts = facts.filter((f) => f.confidence === 'inferred').map(formatFactLine);
@@ -210,23 +227,23 @@ export function renderLedgerXml(state, maxBytes = DEFAULT_LEDGER_MAX_BYTES) {
     { header: 'Inferred Facts:', items: inferredFacts },
   ];
 
-  const fullRendered = composeLedgerXml(fullSections, false);
+  const fullRendered = composeLedgerXml(fullSections, false, composeOpts);
   if (utf8Bytes(fullRendered) <= maxBytes) {
     return fullRendered;
   }
 
   // Budget exceeded: prioritize Verified Facts and Falsified Hypotheses (newest kept first),
   // then remaining sections if room permits, always strictly <= maxBytes.
-  const openTag = '<security_fact_ledger>';
-  const closeTag = '</security_fact_ledger>';
-  const minEnvelope = `${openTag}\n${TRUNCATION_NOTE}\n${closeTag}`;
+  const openTag = `<${tagName}${attrs ? ` ${attrs}` : ''}>`;
+  const closeTag = `</${tagName}>`;
+  const minEnvelope = `${openTag}\n${truncationNote}\n${closeTag}`;
   if (utf8Bytes(minEnvelope) >= maxBytes) {
     const bare = `${openTag}\n${closeTag}`;
     if (utf8Bytes(bare) >= maxBytes) {
       return sliceUtf8Bytes(bare, maxBytes);
     }
     const innerBudget = maxBytes - utf8Bytes(bare) - 1;
-    const clippedNote = clipLineToBytes(TRUNCATION_NOTE, Math.max(0, innerBudget));
+    const clippedNote = clipLineToBytes(truncationNote, Math.max(0, innerBudget));
     return clippedNote ? `${openTag}\n${clippedNote}\n${closeTag}` : bare;
   }
 
@@ -248,6 +265,7 @@ export function renderLedgerXml(state, maxBytes = DEFAULT_LEDGER_MAX_BYTES) {
         { header: 'Inferred Facts:', items: [...kept.inferredFacts].reverse() },
       ],
       true,
+      composeOpts,
     );
 
   const tryAdd = (bucketKey, line, allowClip) => {

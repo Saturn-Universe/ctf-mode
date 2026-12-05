@@ -166,6 +166,12 @@ export function createBoardService(boardOrProvider, port, readLedgerLegacy, logg
       const sessions = await provider.listSessions();
       return json(res, 200, { sessions, defaultSessionId: provider.getDefaultSessionId() });
     }
+    if (requestUrl.pathname === '/api/board-grant') {
+      const requestedSessionId = requestedSessionFrom(requestUrl);
+      const grant = await provider.getBoardActionGrant?.(requestedSessionId);
+      if (!grant) return json(res, 404, { error: 'NO_ACTIVE_RUN' });
+      return json(res, 200, grant);
+    }
     if (requestUrl.pathname === '/api/board') {
       const requestedSessionId = requestedSessionFrom(requestUrl);
       const result = await snapshotFor(requestedSessionId);

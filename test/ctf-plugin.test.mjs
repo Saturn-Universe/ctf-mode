@@ -98,6 +98,9 @@ function matchSubset(actual, expected, at = 'root') {
 
 async function host(root, config = {}, options = {}) {
   const handlers = new Map();
+  const hooks = [];
+  const contextProviders = [];
+  const completionGuards = new Map();
   const secrets = [];
   const reportedStatuses = [];
   const boardReady = Promise.withResolvers();
@@ -126,6 +129,13 @@ async function host(root, config = {}, options = {}) {
         lifecycleListeners.add(listener);
         return () => lifecycleListeners.delete(listener);
       },
+      ...(options.queryToolExecutions ? { queryToolExecutions: options.queryToolExecutions } : {}),
+      ...(options.createBoardActionGrant ? { createBoardActionGrant: options.createBoardActionGrant } : {}),
+      ...(options.bindCoordinatorWake ? { bindCoordinatorWake: options.bindCoordinatorWake } : {}),
+      registerCompletionGuard: (id, guard) => {
+        completionGuards.set(id, guard);
+        return () => completionGuards.delete(id);
+      },
       resolveWorkspaceAssignment:
         options.resolveWorkspaceAssignment ??
         (async ({ agentSessionId }) => {
@@ -140,8 +150,21 @@ async function host(root, config = {}, options = {}) {
         handlers.set(definition.name, handler);
         return () => handlers.delete(definition.name);
       },
-      registerHook: () => {},
-      registerContextProvider: () => {},
+      registerHook: (hook) => {
+        hooks.push(hook);
+        return () => {
+          const idx = hooks.indexOf(hook);
+          if (idx >= 0) hooks.splice(idx, 1);
+        };
+      },
+      registerContextProvider: (provider, options) => {
+        const entry = { provider, options };
+        contextProviders.push(entry);
+        return () => {
+          const idx = contextProviders.indexOf(entry);
+          if (idx >= 0) contextProviders.splice(idx, 1);
+        };
+      },
       registerModelProfile: () => {},
       onDispose: (cleanup) => dispose.push(cleanup),
     },
@@ -158,6 +181,9 @@ async function host(root, config = {}, options = {}) {
     boardReady: boardReady.promise,
     syncWorkspaceSubpathsCalls,
     handlers,
+    hooks,
+    contextProviders,
+    completionGuards,
     async emitWorkerLifecycle(event) {
       for (const listener of lifecycleListeners) {
         await listener(event);
@@ -1571,6 +1597,10 @@ it('filters ctf_platform_sync and ctf_board_init by categories/challengeIds and 
         }),
       );
     }
+    if (url === '/api/v1/challenges/attempt' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, data: { status: 'correct', message: 'Correct' } }));
+    }
     res.writeHead(404).end();
   });
 
@@ -1609,7 +1639,10 @@ it('filters ctf_platform_sync and ctf_board_init by categories/challengeIds and 
   assert.equal(afterFail.status, 'queued');
   assert.deepEqual(afterFail.helpers ?? [], []);
 
-  await a.call('board_update', { challengeId: 'ctfd-2', status: 'solved', note: 'FLAG{ok}' });
+  matchSubset(await a.call('board_update', { challengeId: 'ctfd-2', status: 'solved' }), {
+    error: { code: 'PLATFORM_VERIFICATION_REQUIRED' },
+  });
+  payload(await a.call('platform_submit', { challengeId: 'ctfd-2', answer: 'FLAG{ok}', confirm: true }));
   await a.emitWorkerLifecycle({ runId: 'run-1', phase: 'started', memberId: 'rev-2', parentMemberId: 'main', workSubpath: 'ctfd-2' });
   await a.emitWorkerLifecycle({ runId: 'run-1', phase: 'completed', memberId: 'rev-2', parentMemberId: 'main', workSubpath: 'ctfd-2', status: 'interrupted' });
   assert.equal(payload(await a.call('board_status', { challengeId: 'ctfd-2' })).challenges[0].status, 'solved');
@@ -2286,4 +2319,869 @@ it('returns actionable CHALLENGE_SCOPE_REQUIRED diagnostics for unbound, unregis
   matchSubset(secretMismatch, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
   assert.ok(!secretMismatch.error.message.includes(secretToken));
   assert.ok(secretMismatch.error.message.includes('[REDACTED]'));
+});
+
+it('sends CTFd CSRF-Token with refresh retry, unlocks free hints, exports connection_info, and follows redirected downloads safely', async () => {
+  const root = await workspace();
+  const a = await host(root, { auto_submit: true });
+  let currentCsrf = 'initial-csrf-nonce-1111111111111111';
+  let submitAttempts = 0;
+  let cdnSawAuthHeader = false;
+  let cdnSawCookieHeader = false;
+
+  const cdnUrl = await mockHttp((req, res) => {
+    if (req.headers.authorization) cdnSawAuthHeader = true;
+    if (req.headers.cookie) cdnSawCookieHeader = true;
+    if (req.url === '/signed/archive.bin') return void res.end('cdn-archive-bytes');
+    res.writeHead(404).end();
+  });
+
+  const ctfdUrl = await mockHttp(async (req, res) => {
+    if (req.url === '/login' && req.method === 'GET') {
+      res.setHeader('Set-Cookie', 'session=ctfd-init; HttpOnly');
+      return void res.end('<input name="nonce" value="login-nonce-0000000000000000">');
+    }
+    if (req.url === '/login' && req.method === 'POST') {
+      res.writeHead(302, { Location: '/challenges', 'Set-Cookie': 'session=ctfd-authed; HttpOnly' }).end();
+      return;
+    }
+    if (req.headers.cookie !== 'session=ctfd-authed') return void res.writeHead(401).end();
+    if (req.url === '/challenges' && req.method === 'GET') {
+      return void res.end(`<script>window.init = {'csrfNonce': "${currentCsrf}"};</script>`);
+    }
+    if (req.url === '/api/v1/challenges') {
+      return void res.end(JSON.stringify({ success: true, data: [{ id: 20, solves: 12 }, { id: 21, solves: 3 }] }));
+    }
+    if (req.url === '/api/v1/challenges/20') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            id: 20,
+            name: 'Print Bait',
+            description: 'Connect to the printer.',
+            category: 'Misc',
+            value: 50,
+            type: 'dynamic_iac',
+            connection_info: 'nc chal.example 30003',
+            hints: [
+              { id: 7, cost: 0, title: 'Free clue' },
+              { id: 8, cost: 50, title: 'Paid clue' },
+            ],
+            files: ['/files/hash/archive.bin?token=signed-jwt', '/files/hash/broken.bin'],
+          },
+        }),
+      );
+    }
+    if (req.url === '/api/v1/challenges/21') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: { id: 21, name: 'Clean Task', description: 'Offline task', category: 'Web', value: 100, files: [] },
+        }),
+      );
+    }
+    if (req.url === '/api/v1/hints/7') {
+      return void res.end(JSON.stringify({ success: true, data: { id: 7, content: 'Try M23/M24.' } }));
+    }
+    if (req.url === '/files/hash/archive.bin?token=signed-jwt') {
+      res.writeHead(302, { Location: `${cdnUrl}/signed/archive.bin` }).end();
+      return;
+    }
+    if (req.url === '/files/hash/broken.bin') {
+      res.writeHead(500).end('storage error');
+      return;
+    }
+    if (req.url === '/api/v1/challenges/attempt' && req.method === 'POST') {
+      submitAttempts += 1;
+      // First attempt simulates stale CSRF nonce -> 403 JSON (NOT CAPTCHA), refresh succeeds on retry.
+      if (submitAttempts === 1) {
+        currentCsrf = 'refreshed-csrf-nonce-2222222222222222';
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return void res.end(JSON.stringify({ message: "You don't have the permission to access the requested resource." }));
+      }
+      if (req.headers['csrf-token'] !== currentCsrf) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return void res.end(JSON.stringify({ message: 'Bad CSRF' }));
+      }
+      return void res.end(JSON.stringify({ success: true, data: { status: 'correct', message: 'Correct' } }));
+    }
+    if (req.url === '/api/v1/plugins/ctfd-chall-manager/instance' && req.method === 'POST') {
+      if (req.headers['csrf-token'] !== currentCsrf) return void res.writeHead(403).end();
+      return void res.end(JSON.stringify({ success: true, data: { connectionInfo: 'nc dyn.example 40001', entry: 'nc dyn.example 40001' } }));
+    }
+    if (req.url === '/api/v1/plugins/ctfd-chall-manager/instance' && req.method === 'DELETE') {
+      if (req.headers['csrf-token'] !== currentCsrf) return void res.writeHead(403).end();
+      return void res.end(JSON.stringify({ success: true }));
+    }
+    res.writeHead(404).end();
+  });
+
+  matchSubset(
+    payload(await a.call('platform_connect', { platform: 'ctfd', baseUrl: ctfdUrl, auth: { username: 'Saturn', password: 'pw' } })),
+    { connected: true },
+  );
+  const synced = payload(await a.call('platform_sync', { downloadAttachments: true }));
+  assert.equal(synced.imported, 2);
+  assert.equal(synced.downloadedAttachments, 1);
+  assert.equal(synced.failedAttachments.length, 1);
+  assert.equal(synced.failedAttachments[0].name, 'broken.bin');
+  assert.equal(cdnSawAuthHeader, false, 'cross-origin download redirect must strip Authorization');
+  assert.equal(cdnSawCookieHeader, false, 'cross-origin download redirect must strip Cookie');
+  assert.equal(await readFile(path.join(root, 'ctfd-20/attachments/archive.bin'), 'utf8'), 'cdn-archive-bytes');
+
+  const desc = await readFile(path.join(root, 'ctfd-20/platform-description.md'), 'utf8');
+  assert.ok(desc.includes('nc chal.example 30003'));
+  assert.ok(desc.includes('Try M23/M24.'));
+  assert.ok(desc.includes('Paid clue (cost 50)'));
+
+  const submitted = payload(await a.call('platform_submit', { challengeId: 'ctfd-20', answer: 'TUCTF{ok}', confirm: true }));
+  assert.equal(submitted.correct, true);
+  assert.equal(submitAttempts, 2, 'CTFd 403 should refresh CSRF-Token and retry once');
+
+  // ctfd-chall-manager dynamic instance support
+  const started = payload(await a.call('platform_instance', { challengeId: 'ctfd-20', action: 'start' }));
+  assert.equal(started.active, true);
+  assert.equal(started.host, 'dyn.example');
+  assert.equal(started.port, 40001);
+
+  // Completion guard holds completion while a remote instance lease is active
+  const guard = a.completionGuards.get('ctf-completion-guard');
+  assert.ok(guard, 'ctf-completion-guard must be registered');
+  const blocked = await guard({ runId: 'run-1', agentSessionId: 'main', turnId: 'turn-1', signal: AbortSignal.timeout(5000) });
+  assert.equal(blocked.kind, 'continue');
+  assert.match(blocked.reason, /ctfd-20/);
+
+  payload(await a.call('platform_instance', { challengeId: 'ctfd-20', action: 'stop' }));
+  const allowed = await guard({ runId: 'run-1', agentSessionId: 'main', turnId: 'turn-1', signal: AbortSignal.timeout(5000) });
+  assert.equal(allowed.kind, 'allow');
+});
+
+it('allows bound workers to omit challengeId on board_update/instance/submit and wires dev.10 policy, diagnostics, and board grants', async () => {
+  const root = await workspace();
+  await mkdir(path.join(root, 'task_01'), { recursive: true });
+  await writeFile(path.join(root, 'task_01', 'README.md'), 'task');
+  const a = await host(
+    root,
+    { max_helpers_per_challenge: 2 },
+    {
+      queryToolExecutions: async () => ({
+        records: [
+          {
+            toolCallId: 'tc-1',
+            agentSessionId: 'worker-a',
+            memberId: 'w-lizard',
+            role: 'worker',
+            toolName: 'shell',
+            outcome: { status: 'error', error: { code: 'TIMEOUT', message: 'Process timed out' } },
+          },
+          {
+            toolCallId: 'tc-2',
+            agentSessionId: 'worker-a',
+            memberId: 'w-lizard',
+            role: 'worker',
+            toolName: 'shell',
+            outcome: { status: 'error', error: { code: 'TIMEOUT', message: 'Process timed out' } },
+          },
+        ],
+      }),
+      createBoardActionGrant: async (runId) => ({
+        grant: `grant-for-${runId}`,
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      }),
+    },
+  );
+  payload(await a.call('scan_workspace'));
+  const boardUrl = await a.boardReady;
+
+  // Worker can omit challengeId on ctf_board_update (auto-resolved from workSubpath)
+  const updated = payload(await a.call('board_update', { status: 'running', summary: 'Working' }, 'worker'));
+  assert.equal(updated.id, 'task_01');
+  assert.equal(updated.status, 'running');
+
+  // Coordinator omitting challengeId gets INVALID_INPUT
+  matchSubset(await a.call('board_update', { status: 'running' }, 'main'), {
+    status: 'error',
+    error: { code: 'INVALID_INPUT' },
+  });
+
+  // Coordinator board_status includes dev.10 workerDiagnostics from queryToolExecutions
+  const status = payload(await a.call('board_status', { compact: true }, 'main'));
+  assert.equal(status.workerDiagnostics.length, 1);
+  assert.equal(status.workerDiagnostics[0].memberId, 'w-lizard');
+  assert.equal(status.workerDiagnostics[0].shellTimeouts, 2);
+
+  // Authenticated /api/board-grant returns the cached Run-scoped board action grant
+  const grantResp = await fetch(`${boardUrl}/api/board-grant`);
+  assert.equal(grantResp.status, 200);
+  const grantBody = await grantResp.json();
+  assert.equal(grantBody.runId, 'run-1');
+  assert.equal(grantBody.grant, 'grant-for-run-1');
+
+  // dev.10 evaluateToolPermission hook denies worker spawning > max_helpers_per_challenge and web_fetch to board UI
+  const policyHook = a.hooks.find((h) => h.id === 'ctf-policy-guard');
+  assert.ok(policyHook);
+  assert.equal(
+    await policyHook.beforeModelRequest({ runId: 'run-1', sessionId: 'default' }),
+    undefined,
+    'beforeModelRequest must return undefined (not the full ModelRequest)',
+  );
+  const denySpawn = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'worker',
+      arguments: { members: [{ id: 'h1' }, { id: 'h2' }, { id: 'h3' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(denySpawn.decision, 'deny');
+  const allowSpawn = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'worker',
+      arguments: { members: [{ id: 'h1' }, { id: 'h2' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(allowSpawn.decision, 'allow');
+  const denyBoardFetch = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'web_fetch' },
+      role: 'worker',
+      arguments: { url: `${boardUrl}/api/board` },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(denyBoardFetch.decision, 'deny');
+});
+
+it('extracts ctfd-chall-manager connectionInfo via GET fallback and filters ctf_platform_sync by challengeIds', async () => {
+  const root = await workspace();
+  const a = await host(root);
+  const fetchedDetails = [];
+  const ctfdUrl = await mockHttp((req, res) => {
+    if (req.headers.authorization !== 'Token ctfd-cm-token') return void res.writeHead(401).end();
+    if (req.url === '/api/v1/challenges') {
+      return void res.end(JSON.stringify({ success: true, data: [{ id: 16 }, { id: 36 }] }));
+    }
+    if (req.url === '/api/v1/challenges/16') {
+      fetchedDetails.push(16);
+      return void res.end(JSON.stringify({ success: true, data: { id: 16, name: 'Stale Press', description: 'A', category: 'Web', value: 50, files: [] } }));
+    }
+    if (req.url === '/api/v1/challenges/36') {
+      fetchedDetails.push(36);
+      return void res.end(JSON.stringify({ success: true, data: { id: 36, name: 'MedGraph: Reloaded', description: 'B', category: 'Web', value: 50, type: 'dynamic_iac', files: [] } }));
+    }
+    if (req.url === '/api/v1/plugins/ctfd-chall-manager/instance' && req.method === 'POST') {
+      return void res.end(JSON.stringify({ success: true, data: {} }));
+    }
+    if (req.url === '/api/v1/plugins/ctfd-chall-manager/instance?challengeId=36' && req.method === 'GET') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            connectionInfo: 'https://medgraph-abc123.instances.tuctf.com',
+            until: '2026-12-05T15:00:00Z',
+          },
+        }),
+      );
+    }
+    if (req.url === '/api/v1/plugins/ctfd-chall-manager/instance' && req.method === 'DELETE') {
+      return void res.end(JSON.stringify({ success: true }));
+    }
+    res.writeHead(404).end();
+  });
+
+  payload(await a.call('platform_connect', { platform: 'ctfd', baseUrl: ctfdUrl, auth: { token: 'ctfd-cm-token' } }));
+  const synced = payload(await a.call('platform_sync', { challengeIds: ['36'], downloadAttachments: false }));
+  assert.equal(synced.synced, 1);
+  assert.deepEqual(fetchedDetails, [36], 'CTFd sync with challengeIds must not fetch unrelated challenges');
+
+  const started = payload(await a.call('platform_instance', { challengeId: 'ctfd-36', action: 'start' }));
+  assert.equal(started.active, true);
+  assert.equal(started.entry, 'https://medgraph-abc123.instances.tuctf.com');
+  assert.equal(started.host, 'medgraph-abc123.instances.tuctf.com');
+  assert.equal(started.port, 443);
+  assert.equal(started.expiresAt, '2026-12-05T15:00:00.000Z');
+});
+
+it('blocks live-contest writeup web_search queries while allowing technical searches and ask_operator', async () => {
+  const root = await workspace();
+  const a = await host(root);
+  payload(await a.call('board_init', { title: 'TUCTF 2026' }));
+  payload(
+    await a.call('board_register', {
+      challenges: [
+        { id: 'ctfd-34', title: 'Very Loveable', workSubpath: 'ctfd-34', category: 'Reverse', status: 'running' },
+        { id: 'ctfd-37', title: 'Capture the Wrapped', workSubpath: 'ctfd-37', category: 'Forensics', status: 'queued' },
+      ],
+    }),
+  );
+
+  const policyHook = a.hooks.find((h) => h.id === 'ctf-policy-guard');
+  assert.ok(policyHook);
+
+  for (const blockedQuery of [
+    'TUCTF "Very Loveable" reverse engineering writeup',
+    'TUCTF "Capture the Wrapped" writeup flag',
+    'github TUCTF 2026 challenges "capture-the-wrapped"',
+    'Very Loveable solution walkthrough',
+    '"Wavvy" Wrapped 2026 CTF writeup spectrogram',
+  ]) {
+    const decision = await policyHook.evaluateToolPermission(
+      { definition: { name: 'web_search' }, role: 'worker', runId: 'run-1', arguments: { query: blockedQuery } },
+      { decision: 'allow' },
+    );
+    assert.equal(decision.decision, 'deny', `Expected WP search to be blocked: ${blockedQuery}`);
+  }
+
+  for (const allowedQuery of [
+    'RORAPACK packer PE .orca0 section CTF',
+    '"RORAPACK"',
+    'LuaJIT bytecode decompiler python',
+    'CVE-2024-12345 Flask session forgery',
+  ]) {
+    const decision = await policyHook.evaluateToolPermission(
+      { definition: { name: 'web_search' }, role: 'worker', runId: 'run-1', arguments: { query: allowedQuery } },
+      { decision: 'allow' },
+    );
+    assert.equal(decision.decision, 'allow', `Expected technical search to be allowed: ${allowedQuery}`);
+  }
+
+  // ask_operator remains allowed for both main and workers so genuine human-gated flags are never lost
+  const allowMainAsk = await policyHook.evaluateToolPermission(
+    { definition: { name: 'ask_operator' }, role: 'main', runId: 'run-1', arguments: { kind: 'external', prompt: 'help' } },
+    { decision: 'allow' },
+  );
+  assert.equal(allowMainAsk.decision, 'allow');
+  const allowWorkerAsk = await policyHook.evaluateToolPermission(
+    { definition: { name: 'ask_operator' }, role: 'worker', runId: 'run-1', arguments: { kind: 'external', prompt: 'join discord' } },
+    { decision: 'allow' },
+  );
+  assert.equal(allowWorkerAsk.decision, 'allow');
+
+  // Opt-out via block_live_writeup_search: false permits WP searches (e.g. recycled domestic contests)
+  const root2 = await workspace();
+  const b = await host(root2, { block_live_writeup_search: false });
+  payload(await b.call('board_init', { title: 'TUCTF 2026' }));
+  const bHook = b.hooks.find((h) => h.id === 'ctf-policy-guard');
+  const optOut = await bHook.evaluateToolPermission(
+    { definition: { name: 'web_search' }, role: 'worker', runId: 'run-1', arguments: { query: 'TUCTF writeup' } },
+    { decision: 'allow' },
+  );
+  assert.equal(optOut.decision, 'allow');
+});
+
+it('prevents unverified platform solved status, persists wrong-answer dedupe across restarts, and reverts ghost solved on rejection', async () => {
+  const root = await workspace();
+  let attempts = 0;
+  const ctfdUrl = await mockHttp((req, res) => {
+    if (req.url === '/api/v1/challenges') {
+      return void res.end(JSON.stringify({ success: true, data: [{ id: 24 }] }));
+    }
+    if (req.url === '/api/v1/challenges/24') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: { id: 24, name: 'Vice City', description: 'Race', category: 'Car', value: 497, files: [] },
+        }),
+      );
+    }
+    if (req.url === '/api/v1/challenges/attempt' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        attempts += 1;
+        const parsed = JSON.parse(body);
+        if (parsed.submission === 'TUCTF{real_flag}') {
+          return void res.end(JSON.stringify({ success: true, data: { status: 'correct', message: 'Correct' } }));
+        }
+        return void res.end(JSON.stringify({ success: true, data: { status: 'incorrect', message: 'Incorrect' } }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const a = await host(root, { auto_submit: true, submit_min_interval_ms: 0 });
+  payload(await a.call('platform_connect', { platform: 'ctfd', baseUrl: ctfdUrl, auth: { token: 'tok-ghost' } }));
+  payload(await a.call('platform_sync'));
+
+  // Direct board_update to solved on a platform challenge must be rejected before platform verification
+  matchSubset(await a.call('board_update', { challengeId: 'ctfd-24', status: 'solved' }), {
+    error: { code: 'PLATFORM_VERIFICATION_REQUIRED' },
+  });
+
+  // Simulate a legacy ghost-solved entry on disk without platformVerified
+  const boardPath = path.join(root, '.saturn/plugins/ctf/board.json');
+  const rawBoard = JSON.parse(await readFile(boardPath, 'utf8'));
+  rawBoard.challenges[0].status = 'solved';
+  await writeFile(boardPath, `${JSON.stringify(rawBoard, null, 2)}\n`);
+
+  // Incorrect submission reverts ghost solved back to queued and persists rejected hash
+  const rejected = payload(
+    await a.call('platform_submit', { challengeId: 'ctfd-24', answer: 'TUCTF{CTF_FLAG_BUS_is_not_set}' }),
+  );
+  assert.equal(rejected.correct, false);
+  assert.equal(rejected.boardStatus, 'queued');
+  assert.equal(attempts, 1);
+  const afterReject = payload(await a.call('board_status', { challengeId: 'ctfd-24' })).challenges[0];
+  assert.equal(afterReject.status, 'queued');
+  assert.equal(afterReject.rejectedAttempts, 1);
+  assert.ok(!(await readFile(boardPath, 'utf8')).includes('CTF_FLAG_BUS_is_not_set'));
+  await a.stop();
+
+  // Across Host restart, the rejected flag is still deduplicated via persisted rejectedHashes
+  const b = await host(root, { auto_submit: true, submit_min_interval_ms: 0 });
+  const dup = payload(
+    await b.call('platform_submit', { challengeId: 'ctfd-24', answer: 'TUCTF{CTF_FLAG_BUS_is_not_set}' }),
+  );
+  assert.equal(dup.submitted, false);
+  assert.equal(dup.code, 'DUPLICATE_WRONG_ANSWER');
+  assert.equal(attempts, 1);
+
+  // Real flag verifies and marks solved + platformVerified
+  const ok = payload(await b.call('platform_submit', { challengeId: 'ctfd-24', answer: 'TUCTF{real_flag}' }));
+  assert.equal(ok.correct, true);
+  assert.equal(ok.boardStatus, 'solved');
+  const afterSolve = payload(await b.call('board_status', { challengeId: 'ctfd-24' })).challenges[0];
+  assert.equal(afterSolve.status, 'solved');
+  assert.equal(afterSolve.platformVerified, true);
+});
+
+it('indexes shared attachments into relatedChallenges, exposes read-only verified facts in ctf_query_ledger, tracks locked hints, and emits reDispatchAudit', async () => {
+  const root = await workspace();
+  const sharedBinary = Buffer.from('ELF-SHARED-CAR-GAME-CONNECT-BINARY-' + 'A'.repeat(128));
+  const uniqueAsset = Buffer.from('UNIQUE-CRUMB-LOGGED-ZIP-CONTENT-' + 'B'.repeat(128));
+  let hintUnlocked = false;
+  const ctfdUrl = await mockHttp((req, res) => {
+    if (req.url === '/api/v1/challenges') {
+      return void res.end(JSON.stringify({ success: true, data: [{ id: 24 }, { id: 25 }, { id: 30 }] }));
+    }
+    if (req.url === '/api/v1/challenges/24') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            id: 24,
+            name: 'Vice City',
+            description: 'Race 1',
+            category: 'Car',
+            value: 497,
+            files: ['/files/h1/car-game-connect'],
+          },
+        }),
+      );
+    }
+    if (req.url === '/api/v1/challenges/25') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            id: 25,
+            name: 'Dadnuvo',
+            description: 'Race 2',
+            category: 'Car',
+            value: 493,
+            files: ['/files/h2/car-game-connect'],
+            hints: [
+              { id: 101, cost: 0, content: 'Play honestly first' },
+              hintUnlocked
+                ? { id: 102, title: 'Paid Hint', cost: 50, content: 'Check 0x540' }
+                : { id: 102, title: 'Paid Hint', cost: 50 },
+            ],
+          },
+        }),
+      );
+    }
+    if (req.url === '/api/v1/challenges/30') {
+      return void res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            id: 30,
+            name: 'Crumb Trail',
+            description: 'AES log',
+            category: 'Forensics',
+            value: 247,
+            files: ['/files/h3/logged.zip'],
+          },
+        }),
+      );
+    }
+    if (req.url === '/files/h1/car-game-connect' || req.url === '/files/h2/car-game-connect') {
+      return void res.end(sharedBinary);
+    }
+    if (req.url === '/files/h3/logged.zip') {
+      return void res.end(uniqueAsset);
+    }
+    res.writeHead(404).end();
+  });
+
+  const a = await host(
+    root,
+    {},
+    {
+      resolveWorkspaceAssignment: async ({ agentSessionId }) => {
+        if (String(agentSessionId) === 'main') return { role: 'main' };
+        if (String(agentSessionId) === 'w24') return { role: 'worker', workSubpath: 'ctfd-24' };
+        return { role: 'worker', workSubpath: 'ctfd-25' };
+      },
+    },
+  );
+  payload(await a.call('platform_connect', { platform: 'ctfd', baseUrl: ctfdUrl, auth: { token: 'tok-rel' } }));
+  payload(await a.call('platform_sync'));
+
+  const status25 = payload(await a.call('board_status', { challengeId: 'ctfd-25' })).challenges[0];
+  assert.deepEqual(status25.relatedChallenges, [{ id: 'ctfd-24', sharedAttachments: ['car-game-connect'] }]);
+  assert.deepEqual(status25.lockedHints, [{ id: 102, title: 'Paid Hint', cost: 50 }]);
+  assert.equal(status25.attachmentHashes, undefined, 'internal attachmentHashes should not clutter board_status');
+
+  const status30 = payload(await a.call('board_status', { challengeId: 'ctfd-30' })).challenges[0];
+  assert.equal(status30.relatedChallenges, undefined);
+
+  // Worker on ctfd-24 records one verified and one inferred fact
+  payload(
+    await a.call(
+      'record_fact',
+      { category: 'primitive', confidence: 'verified', summary: 'Type-4 entry header is (len<<12)|can_id', evidence: '0x5417e' },
+      'w24',
+    ),
+  );
+  payload(
+    await a.call(
+      'record_fact',
+      { category: 'primitive', confidence: 'inferred', summary: 'Unverified guess' },
+      'w24',
+    ),
+  );
+
+  // Worker on ctfd-25 queries its own ledger and automatically sees ctfd-24's verified facts (not inferred)
+  const q25 = payload(await a.call('query_ledger', {}, 'w25'));
+  assert.equal(q25.facts.length, 0);
+  assert.equal(q25.relatedVerifiedFacts.length, 1);
+  assert.equal(q25.relatedVerifiedFacts[0].challengeId, 'ctfd-24');
+  assert.deepEqual(q25.relatedVerifiedFacts[0].sharedAttachments, ['car-game-connect']);
+  assert.equal(q25.relatedVerifiedFacts[0].facts.length, 1);
+  assert.match(q25.relatedVerifiedFacts[0].facts[0].summary, /len<<12/);
+
+  // Explicit opt-out omits relatedVerifiedFacts
+  const q25NoRel = payload(await a.call('query_ledger', { includeRelated: false }, 'w25'));
+  assert.equal(q25NoRel.relatedVerifiedFacts, undefined);
+
+  // Worker on ctfd-25 still cannot write to ctfd-24
+  matchSubset(
+    await a.call(
+      'record_fact',
+      { challengeId: 'ctfd-24', category: 'asset', confidence: 'inferred', summary: 'nope' },
+      'w25',
+    ),
+    { error: { code: 'CHALLENGE_SCOPE_REQUIRED' } },
+  );
+
+  // Dispatch ctfd-25 twice -> reDispatchAudit appears with lockedHintCount and relatedChallengeIds
+  payload(await a.call('board_update', { challengeId: 'ctfd-25', status: 'running', worker: 'w-dnv1' }));
+  payload(await a.call('board_update', { challengeId: 'ctfd-25', status: 'queued' }));
+  payload(await a.call('board_update', { challengeId: 'ctfd-25', status: 'running', worker: 'w-dnv2' }));
+  const audit25 = payload(await a.call('board_status', { challengeId: 'ctfd-25' })).challenges[0];
+  assert.equal(audit25.retryBudgetWarning, true);
+  assert.equal(audit25.reDispatchAudit.dispatchCount, 2);
+  assert.equal(audit25.reDispatchAudit.lockedHintCount, 1);
+  assert.deepEqual(audit25.reDispatchAudit.relatedChallengeIds, ['ctfd-24']);
+
+  // Incremental re-sync with downloadAttachments: false preserves existing attachments & clears unlocked lockedHints
+  hintUnlocked = true;
+  payload(await a.call('platform_sync', { challengeIds: ['ctfd-25'], downloadAttachments: false }));
+  const afterResync = payload(await a.call('board_status', { challengeId: 'ctfd-25' })).challenges[0];
+  assert.deepEqual(afterResync.attachments, ['attachments/car-game-connect']);
+  assert.deepEqual(afterResync.relatedChallenges, [{ id: 'ctfd-24', sharedAttachments: ['car-game-connect'] }]);
+  assert.equal(afterResync.lockedHints, undefined);
+});
+
+it('injects challenge-scoped ledger XML with readable authorRole and caches per turn continuation', async () => {
+  const root = await workspace();
+  await mkdir(path.join(root, 'web'), { recursive: true });
+  await writeFile(path.join(root, 'web', 'README.md'), 'SimpleBlog');
+  const a = await host(
+    root,
+    {},
+    {
+      resolveWorkspaceAssignment: async ({ agentSessionId }) => {
+        if (String(agentSessionId) === 'main') return { role: 'main' };
+        return { role: 'worker', workSubpath: 'web' };
+      },
+    },
+  );
+  const secretValue = 'secret-session-cookie-9999';
+  a.secrets.push(secretValue);
+
+  const scanned = payload(await a.call('scan_workspace'));
+  assert.match(scanned.workerPathHint, /\/workspace/);
+
+  const policyHook = a.hooks.find((h) => h.id === 'ctf-policy-guard');
+  assert.ok(policyHook);
+  // Seed memberId mapping via evaluateToolPermission (just like Saturn Host does before tool execution)
+  await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'ctf_record_fact' },
+      role: 'worker',
+      runId: 'run-1',
+      agentSessionId: 'w-uuid-4',
+      memberId: 'blogworker4',
+      arguments: {},
+    },
+    { decision: 'allow' },
+  );
+
+  // Worker records a verified fact without passing author_role -> resolves to readable memberId (not UUID)
+  const f1 = payload(
+    await a.call(
+      'record_fact',
+      {
+        category: 'primitive',
+        confidence: 'verified',
+        summary: `bulk.php index desync SQLi (leaked ${secretValue})`,
+        evidence: 'UNION SELECT 1..10 echoed',
+      },
+      'w-uuid-4',
+    ),
+  );
+  assert.equal(f1.authorRole, 'blogworker4');
+
+  // Coordinator records a fact without memberId -> resolves to 'main' (never raw UUID)
+  const f2 = payload(
+    await a.call(
+      'record_fact',
+      {
+        challengeId: 'web',
+        category: 'endpoint',
+        confidence: 'verified',
+        summary: 'Target serves Apache 2.4',
+        evidence: 'Server header',
+      },
+      'main',
+    ),
+  );
+  assert.equal(f2.authorRole, 'main');
+
+  const providerEntry = a.contextProviders.find((entry) => entry.provider.id === 'ctf:fact-ledger');
+  assert.ok(providerEntry, 'ctf:fact-ledger context provider must be registered');
+
+  // Worker receives <ctf_fact_ledger challenge="web"> with author tags and secret redaction
+  const workerCtx = await providerEntry.provider.collect({
+    runId: 'run-1',
+    sessionId: 'default',
+    agentSessionId: 'w-uuid-5',
+    turnId: 'turn-w5-1',
+    state: { surface: { items: [], continuations: [] } },
+  });
+  assert.equal(workerCtx.background.length, 1);
+  const workerXml = workerCtx.background[0].text;
+  assert.match(workerXml, /<ctf_fact_ledger challenge="web">/);
+  assert.match(workerXml, /\[F1 by blogworker4\]/);
+  assert.match(workerXml, /\[REDACTED\]/);
+  assert.ok(!workerXml.includes(secretValue));
+
+  // Main receives <ctf_fact_ledger scope="coordinator"> summarizing active challenges and verified facts
+  const mainCtx = await providerEntry.provider.collect({
+    runId: 'run-1',
+    sessionId: 'default',
+    agentSessionId: 'main',
+    turnId: 'turn-main-1',
+    state: { surface: { items: [], continuations: [] } },
+  });
+  assert.equal(mainCtx.background.length, 1);
+  const mainXml = mainCtx.background[0].text;
+  assert.match(mainXml, /<ctf_fact_ledger scope="coordinator">/);
+  assert.match(mainXml, /\[Challenge web \|/);
+  assert.match(mainXml, /\[F1 by blogworker4\]/);
+
+  // Mid-turn continuation preserves snapshot for KV-cache stability; new turn refreshes with new fact
+  payload(
+    await a.call(
+      'record_fact',
+      {
+        category: 'primitive',
+        confidence: 'verified',
+        summary: 'hook_changeset_promote inserts site_changesets',
+        evidence: 'changesets: 0 -> 1',
+      },
+      'w-uuid-4',
+    ),
+  );
+  const midTurnCtx = await providerEntry.provider.collect({
+    runId: 'run-1',
+    sessionId: 'default',
+    agentSessionId: 'main',
+    turnId: 'turn-main-1',
+    state: {
+      surface: {
+        items: [{ active: true, message: { id: 'msg-1', turnId: 'turn-main-1' } }],
+        continuations: [{ active: true, assistantMessageId: 'msg-1' }],
+      },
+    },
+  });
+  assert.equal(midTurnCtx.background[0].text, mainXml);
+
+  const nextTurnCtx = await providerEntry.provider.collect({
+    runId: 'run-1',
+    sessionId: 'default',
+    agentSessionId: 'main',
+    turnId: 'turn-main-2',
+    state: { surface: { items: [], continuations: [] } },
+  });
+  assert.match(nextTurnCtx.background[0].text, /hook_changeset_promote/);
+});
+
+it('guards main spawn_team against missing/unregistered/duplicate workSubpath and fixes worker lifecycle state machine', async () => {
+  const root = await workspace();
+  await mkdir(path.join(root, 'web'), { recursive: true });
+  await writeFile(path.join(root, 'web', 'README.md'), 'Web task');
+  await mkdir(path.join(root, 'pwn'), { recursive: true });
+  await writeFile(path.join(root, 'pwn', 'README.md'), 'Pwn task');
+  const a = await host(root);
+  const policyHook = a.hooks.find((h) => h.id === 'ctf-policy-guard');
+  assert.ok(policyHook);
+
+  payload(await a.call('scan_workspace'));
+
+  // 1. Missing workSubpath on CTF worker is denied upfront with registered subpaths hint
+  const missingSubpath = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      memberId: 'main',
+      arguments: { members: [{ id: 'blogworker2', task: 'solve' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(missingSubpath.decision, 'deny');
+  assert.match(missingSubpath.reason, /SANDBOX_CONFIG_INVALID/);
+  assert.match(missingSubpath.reason, /web/);
+
+  // 2. Unregistered workSubpath is denied
+  const unregistered = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'ghost', workSubpath: 'crypto', task: 'solve' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(unregistered.decision, 'deny');
+  assert.match(unregistered.reason, /does not match any registered challenge/);
+
+  // 3. Duplicate concurrent Depth-1 workers for the same challenge in one spawn_team call are denied
+  const dupBatch = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: {
+        members: [
+          { id: 'blogworker4', workSubpath: 'web', task: 'route A' },
+          { id: 'blogworker5', workSubpath: 'web', task: 'route B' },
+        ],
+      },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(dupBatch.decision, 'deny');
+  assert.match(dupBatch.reason, /multiple concurrent Depth-1 workers/i);
+
+  // 4. Non-CTF specialist modeRef (wiki-query@1) is allowed without workSubpath
+  const allowWiki = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'wiki-q', modeRef: 'wiki-query@1', task: 'search batch confusion' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(allowWiki.decision, 'allow');
+
+  // 5. Distinct challenges in one batch are allowed
+  const allowDistinct = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: {
+        members: [
+          { id: 'w-web', workSubpath: 'web', task: 'solve web' },
+          { id: 'w-pwn', workSubpath: 'pwn', task: 'solve pwn' },
+        ],
+      },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(allowDistinct.decision, 'allow');
+
+  // 6. Coordinator calling ctf_board_update with worker: "main" & status: "running" does not poison workerHistory or block lifecycle updates
+  const preUpdated = payload(await a.call('board_update', { challengeId: 'web', status: 'running', worker: 'main' }));
+  assert.equal(preUpdated.worker, undefined);
+  assert.equal(preUpdated.workerHistory, undefined);
+
+  await a.emitWorkerLifecycle({ runId: 'run-1', phase: 'started', memberId: 'blogworker', parentMemberId: 'main', workSubpath: 'web' });
+  const whileRunning = payload(await a.call('board_status', { challengeId: 'web' })).challenges[0];
+  assert.equal(whileRunning.status, 'running');
+  assert.equal(whileRunning.worker, 'blogworker');
+  assert.deepEqual(whileRunning.workerHistory, ['blogworker']);
+  assert.equal(whileRunning.dispatchCount, 1);
+  assert.equal(typeof whileRunning.elapsedMs, 'number');
+
+  // 7. Spawning a second concurrent Depth-1 worker on an already-active challenge is denied
+  const dupActive = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'auditor6', workSubpath: 'web', task: 'audit' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(dupActive.decision, 'deny');
+  assert.match(dupActive.reason, /already has an active Depth-1 worker \(blogworker\)/);
+
+  // 8. Completing blogworker transitions status back to queued and allows re-dispatch (which triggers retryBudgetWarning)
+  await a.emitWorkerLifecycle({
+    runId: 'run-1',
+    phase: 'completed',
+    memberId: 'blogworker',
+    parentMemberId: 'main',
+    workSubpath: 'web',
+    status: 'interrupted',
+    usage: { inputTokens: 1000, outputTokens: 200 },
+  });
+  const afterDone = payload(await a.call('board_status', { challengeId: 'web' })).challenges[0];
+  assert.equal(afterDone.status, 'queued');
+  assert.equal(afterDone.tokens, 1200);
+
+  const allowRedispatch = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'blogworker2', workSubpath: 'web', task: 'continue' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(allowRedispatch.decision, 'allow');
+
+  await a.emitWorkerLifecycle({ runId: 'run-1', phase: 'started', memberId: 'blogworker2', parentMemberId: 'main', workSubpath: 'web' });
+  const afterSecondStart = payload(await a.call('board_status', { challengeId: 'web' })).challenges[0];
+  assert.equal(afterSecondStart.worker, 'blogworker2');
+  assert.deepEqual(afterSecondStart.workerHistory, ['blogworker', 'blogworker2']);
+  assert.equal(afterSecondStart.dispatchCount, 2);
+  assert.equal(afterSecondStart.retryBudgetWarning, true);
 });

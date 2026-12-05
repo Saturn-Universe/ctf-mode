@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { access, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createLedgerController } from './src/ledger.mjs';
+import { createLedgerController, DEFAULT_LEDGER_MAX_BYTES, renderLedgerXml } from './src/ledger.mjs';
 import {
   atomicWrite,
   checkedDirectory,
@@ -101,6 +101,10 @@ export function settingsFor(input = {}) {
   if (typeof autoSubmit !== 'boolean') throw new Error('Invalid ctf@1 setting: auto_submit');
   const autoStopOnSolve = input.auto_stop_on_solve ?? true;
   if (typeof autoStopOnSolve !== 'boolean') throw new Error('Invalid ctf@1 setting: auto_stop_on_solve');
+  const blockLiveWriteupSearch = input.block_live_writeup_search ?? true;
+  if (typeof blockLiveWriteupSearch !== 'boolean') {
+    throw new Error('Invalid ctf@1 setting: block_live_writeup_search');
+  }
   let boardToken;
   if (input.board_token !== undefined) {
     if (
@@ -151,6 +155,7 @@ export function settingsFor(input = {}) {
     ...(perChallengeWallTimeMs !== undefined ? { perChallengeWallTimeMs } : {}),
     autoSubmit,
     autoStopOnSolve,
+    blockLiveWriteupSearch,
     wikiRawDir,
     ...(boardToken ? { boardToken } : {}),
     ...(boardPublicHost ? { boardPublicHost } : {}),
@@ -187,12 +192,88 @@ function matchesScopeFilters(item, categorySet, idSet) {
   return catOk && idOk;
 }
 
+const GENERIC_CHALLENGE_TITLES = new Set([
+  'welcome',
+  'sanity',
+  'sanity check',
+  'intro',
+  'introduction',
+  'misc',
+  'miscellaneous',
+  'web',
+  'pwn',
+  'crypto',
+  'cryptography',
+  'reverse',
+  'forensics',
+  'osint',
+  'hardware',
+  'blockchain',
+  'warmup',
+  'warm-up',
+  'test',
+  'demo',
+]);
+
+const WRITEUP_INTENT_RE =
+  /\b(?:write[\s-]?ups?|wp|walkthrough|solution|solutions|solve\s+script|flag|challenge\s+source|challenges?\s+repo(?:sitory)?)\b|题解/iu;
+
+function extractEventTokens(title, baseUrl) {
+  const tokens = new Set();
+  const addToken = (raw) => {
+    if (typeof raw !== 'string') return;
+    const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (!cleaned) return;
+    for (const part of cleaned.split(/\s+/)) {
+      const stem = part.replace(/20\d\d$|^\d+$|^2\d$/g, '');
+      const candidate = stem.length >= 4 ? stem : part;
+      if (candidate.length >= 4 && !['ctf', 'ctfd', 'gzctf', 'saturn', 'chal', 'chals', 'play', 'www', 'http', 'https', 'com', 'org', 'net', 'edu', 'live', 'contest', 'event', 'challenge', 'challenges'].includes(candidate)) {
+        tokens.add(candidate);
+      }
+    }
+  };
+  addToken(title);
+  if (typeof baseUrl === 'string') {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      for (const label of host.split('.')) addToken(label);
+    } catch {
+      // Ignore malformed baseUrl.
+    }
+  }
+  return [...tokens];
+}
+
+export function isLiveWriteupSearchQuery(query, { eventTokens = [], challengeTitles = [], currentYear = new Date().getUTCFullYear() } = {}) {
+  if (typeof query !== 'string' || !query.trim()) return false;
+  const normalized = query.toLowerCase();
+  const compact = normalized.replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+  const hasWriteupIntent = WRITEUP_INTENT_RE.test(normalized);
+  const mentionsEvent = eventTokens.some((token) => normalized.includes(token));
+  const mentionsChallenge = challengeTitles.some((title) => {
+    if (title.length < 5 || GENERIC_CHALLENGE_TITLES.has(title)) return false;
+    const slug = title.replace(/\s+/g, '-');
+    return compact.includes(title) || normalized.includes(slug);
+  });
+  if (mentionsEvent && (hasWriteupIntent || mentionsChallenge || /\b(?:github|repo(?:sitory)?|source|challenges?)\b/iu.test(normalized))) {
+    return true;
+  }
+  if (mentionsChallenge && hasWriteupIntent) {
+    return true;
+  }
+  const hasCurrentYear = new RegExp(`\\b${currentYear}\\b`, 'u').test(normalized);
+  if (hasCurrentYear && /\bctf\b/iu.test(normalized) && /\b(?:write[\s-]?ups?|walkthrough)\b|题解/iu.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
 export default {
   id: 'ctf',
-  version: '0.3.0',
+  version: '0.4.0',
   kind: 'saturn-registrar',
   apiVersion: 1,
-  sdkVersion: '0.1.3-dev.2',
+  sdkVersion: '0.1.3-dev.10',
   async setup(api, config = {}) {
     const { boardToken, boardPublicHost, ...boardSettings } = settingsFor(config);
     if (boardToken) api.registerSecret?.(boardToken);
@@ -203,7 +284,160 @@ export default {
     const leasePools = new Map();
     const sessionPlatformQueues = new Map();
     const leasePoolQueues = new Map();
+    const runSessions = new Map();
+    const sessionGrants = new Map();
+    const sessionWakes = new Map();
+    const workerStartedAt = new Map();
+    const agentMemberIds = new Map();
+    const activeDepth1BySubpath = new Map();
+    const ledgerTurnSnapshots = new Map();
+    const MAX_LEDGER_TURN_SNAPSHOTS = 256;
     let lastActiveSessionId;
+
+    function normalizeSubpath(value) {
+      return typeof value === 'string' ? value.trim().replaceAll('\\', '/').replace(/\/+$/, '') : '';
+    }
+
+    function rememberLedgerTurnSnapshot(turnKey, text) {
+      if (ledgerTurnSnapshots.size >= MAX_LEDGER_TURN_SNAPSHOTS && !ledgerTurnSnapshots.has(turnKey)) {
+        const oldest = ledgerTurnSnapshots.keys().next().value;
+        if (oldest !== undefined) ledgerTurnSnapshots.delete(oldest);
+      }
+      ledgerTurnSnapshots.set(turnKey, text);
+    }
+
+    function hasActiveTurnContinuation(input) {
+      const surface = input?.state?.surface;
+      if (!surface || !Array.isArray(surface.continuations) || !Array.isArray(surface.items)) return false;
+      const activeMessages = new Map();
+      for (const item of surface.items) {
+        if (item?.active && item.message?.id) {
+          activeMessages.set(item.message.id, item.message);
+        }
+      }
+      return surface.continuations.some((block) => {
+        if (!block?.active) return false;
+        const message = activeMessages.get(block.assistantMessageId);
+        return Boolean(message && message.turnId === input.turnId);
+      });
+    }
+
+    function getActiveDepth1Set(sessionId, workSubpath, create = false) {
+      let bySubpath = activeDepth1BySubpath.get(sessionId);
+      if (!bySubpath) {
+        if (!create) return undefined;
+        bySubpath = new Map();
+        activeDepth1BySubpath.set(sessionId, bySubpath);
+      }
+      let members = bySubpath.get(workSubpath);
+      if (!members) {
+        if (!create) return undefined;
+        members = new Set();
+        bySubpath.set(workSubpath, members);
+      }
+      return members;
+    }
+
+    function escapeXmlAttr(value) {
+      return String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replace(/[\r\n]+/g, ' ')
+        .trim();
+    }
+
+    function clipTextUtf8(text, maxBytes) {
+      if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+      if (maxBytes <= 3) return '';
+      let end = Math.min(text.length, maxBytes);
+      while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > maxBytes - 3) {
+        end -= 1;
+      }
+      return `${text.slice(0, end)}...`;
+    }
+
+    function renderCoordinatorLedgerXml(entries, maxBytes = DEFAULT_LEDGER_MAX_BYTES) {
+      if (!entries.length) return '';
+      const openTag = '<ctf_fact_ledger scope="coordinator">';
+      const closeTag = '</ctf_fact_ledger>';
+      const note =
+        'Note: Summary of recorded challenge facts/hypotheses across active workers. Call ctf_query_ledger({ challengeId }) before broadcasting conclusions or re-dispatching, and do not re-record facts already listed here.';
+      const headerOverhead = Buffer.byteLength(`${openTag}\n${note}\n${closeTag}`, 'utf8');
+      if (headerOverhead >= maxBytes) return '';
+      const lines = [openTag, note];
+      let used = headerOverhead;
+      let truncated = false;
+      for (const { challenge, state } of entries) {
+        const facts = [...state.facts.values()];
+        const hypotheses = [...state.hypotheses.values()];
+        if (facts.length === 0 && hypotheses.length === 0) continue;
+        const workerLabel = challenge.worker ? `, worker=${escapeXmlAttr(challenge.worker)}` : '';
+        const sectionHeader = `[Challenge ${escapeXmlAttr(challenge.id)} | status=${escapeXmlAttr(challenge.status ?? 'queued')}${workerLabel} | facts=${facts.length}, hypotheses=${hypotheses.length}]`;
+        const itemLines = [];
+        for (const fact of facts.filter((f) => f.confidence === 'verified').slice(-8)) {
+          const author = fact.authorRole && fact.authorRole !== 'unknown' ? ` by ${escapeXmlAttr(fact.authorRole)}` : '';
+          itemLines.push(`- [${escapeXmlAttr(fact.id)}${author}] (${escapeXmlAttr(fact.category)}) ${clipTextUtf8(escapeXmlAttr(fact.summary), 280)}`);
+        }
+        for (const hyp of hypotheses.slice(-6)) {
+          const author = hyp.authorRole && hyp.authorRole !== 'unknown' ? ` by ${escapeXmlAttr(hyp.authorRole)}` : '';
+          itemLines.push(`- [${escapeXmlAttr(hyp.id)}${author}] (${escapeXmlAttr(hyp.status)}) ${clipTextUtf8(escapeXmlAttr(hyp.title), 240)}`);
+        }
+        if (itemLines.length === 0) {
+          for (const fact of facts.slice(-4)) {
+            const author = fact.authorRole && fact.authorRole !== 'unknown' ? ` by ${escapeXmlAttr(fact.authorRole)}` : '';
+            itemLines.push(`- [${escapeXmlAttr(fact.id)}${author}] (${escapeXmlAttr(fact.category)}/inferred) ${clipTextUtf8(escapeXmlAttr(fact.summary), 240)}`);
+          }
+        }
+        const blockText = [sectionHeader, ...itemLines].join('\n');
+        const blockBytes = Buffer.byteLength(`\n${blockText}`, 'utf8');
+        if (used + blockBytes <= maxBytes - 80) {
+          lines.push(blockText);
+          used += blockBytes;
+        } else {
+          truncated = true;
+          break;
+        }
+      }
+      if (lines.length <= 2) return '';
+      if (truncated) {
+        lines.push('Note: Additional ledger entries omitted to fit budget. Call ctf_query_ledger({ challengeId }) for full details.');
+      }
+      lines.push(closeTag);
+      return lines.join('\n');
+    }
+
+    async function trackRunActivity(runId, rawSessionId) {
+      if (!runId) return;
+      const sessionId = normalizeSessionId(rawSessionId ?? runSessions.get(runId) ?? lastActiveSessionId);
+      runSessions.set(runId, sessionId);
+      if (api.bindCoordinatorWake) {
+        try {
+          sessionWakes.set(sessionId, api.bindCoordinatorWake(runId));
+        } catch {
+          // Ignore when called outside an active Run scope.
+        }
+      }
+      if (api.createBoardActionGrant) {
+        const cached = sessionGrants.get(sessionId);
+        const expiresMs = cached ? Date.parse(cached.expiresAt) : 0;
+        if (!cached || cached.runId !== runId || !Number.isFinite(expiresMs) || expiresMs - Date.now() < 120_000) {
+          try {
+            const issued = await api.createBoardActionGrant(runId);
+            if (issued?.grant) {
+              sessionGrants.set(sessionId, {
+                runId,
+                grant: issued.grant,
+                expiresAt: issued.expiresAt,
+              });
+            }
+          } catch {
+            // Ignore when called outside an active Run scope or plugin is disposing.
+          }
+        }
+      }
+    }
 
     const ledgerSanitizeRecord = (record) => {
       const entries = Object.entries(record).map(([key, value]) =>
@@ -405,6 +639,19 @@ export default {
         return { sessionId: scope.sessionId, board: scope.board };
       },
       readLedger: (sessionId, id) => readLedger(sessionId, id),
+      getBoardActionGrant: async (requestedSessionId) => {
+        const targetId = requestedSessionId
+          ? normalizeSessionId(requestedSessionId)
+          : boardProvider.getDefaultSessionId();
+        const entry = sessionGrants.get(targetId);
+        if (!entry) return undefined;
+        const expiresMs = Date.parse(entry.expiresAt);
+        if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+          sessionGrants.delete(targetId);
+          return undefined;
+        }
+        return entry;
+      },
       watchRoot: async () => api.workspaceRoot,
     };
 
@@ -480,6 +727,7 @@ export default {
         async invoke(input, context) {
           try {
             const session = await getSession(context?.sessionId);
+            await trackRunActivity(context?.runId, session.sessionId);
             const data = redact(await handler(input, context, session));
             const resolvedEffect =
               typeof effect === 'function' ? effect(data) : effect === 'read' ? 'none' : 'applied';
@@ -522,6 +770,7 @@ export default {
     schemaLedger.register({
       registerTool(definition) {
         const name = definition.name.replace(/^security_/, 'ctf_');
+        const isQueryTool = name === 'ctf_query_ledger';
         api.registerTool(
           {
             ...definition,
@@ -532,7 +781,19 @@ export default {
               .replaceAll('security_query_ledger', 'ctf_query_ledger'),
             inputSchema: {
               ...definition.inputSchema,
-              properties: { ...definition.inputSchema.properties, challengeId },
+              properties: {
+                ...definition.inputSchema.properties,
+                challengeId,
+                ...(isQueryTool
+                  ? {
+                      includeRelated: {
+                        type: 'boolean',
+                        description:
+                          'Include read-only verified facts from sibling challenges sharing identical attachments (default true when relatedChallenges exist).',
+                      },
+                    }
+                  : {}),
+              },
             },
             effects: definition.effects === 'read' ? 'read' : 'non_idempotent_write',
             supportsIdempotencyKey: false,
@@ -541,18 +802,76 @@ export default {
             async invoke(input, context) {
               try {
                 const session = await getSession(context?.sessionId);
-                const { challengeId: requested, ...fields } = input;
+                const { challengeId: requested, includeRelated, ...fields } = input;
                 const assignment = await api.resolveWorkspaceAssignment?.(context);
                 if (!requested && assignment?.role === 'main')
                   throw fail('INVALID_INPUT', 'Provide the challengeId for this ledger operation.');
-                const [{ id }] = await accessible(session, requested, context, assignment);
+                const [challenge] = await accessible(session, requested, context, assignment);
+                const { id } = challenge;
                 await prepareLedger(session, id);
                 const handler = session.ledgerHandlers.get(definition.name);
-                const value = await handler.invoke(fields, {
+                const forwardFields = { ...fields };
+                if (
+                  (name === 'ctf_record_fact' || name === 'ctf_record_hypothesis') &&
+                  !(typeof forwardFields.author_role === 'string' && forwardFields.author_role.trim())
+                ) {
+                  const knownMemberId = context?.agentSessionId
+                    ? agentMemberIds.get(context.agentSessionId)
+                    : undefined;
+                  forwardFields.author_role =
+                    knownMemberId ||
+                    (assignment?.role === 'main'
+                      ? 'main'
+                      : challenge.worker && challenge.worker !== 'main'
+                        ? challenge.worker
+                        : assignment?.workSubpath
+                          ? `worker:${normalizeSubpath(assignment.workSubpath)}`
+                          : 'worker');
+                }
+                const value = await handler.invoke(forwardFields, {
                   ...context,
                   runId: id,
                   checkpointSourceRunId: undefined,
                 });
+                if (
+                  isQueryTool &&
+                  includeRelated !== false &&
+                  value?.outcome?.status === 'success' &&
+                  Array.isArray(challenge.relatedChallenges) &&
+                  challenge.relatedChallenges.length > 0
+                ) {
+                  const relatedVerifiedFacts = [];
+                  for (const rel of challenge.relatedChallenges) {
+                    try {
+                      const peer = await readLedger(session.sessionId, rel.id);
+                      const verified = (peer.facts ?? [])
+                        .filter((fact) => fact.confidence === 'verified')
+                        .slice(-20)
+                        .map(({ id: fid, category, summary, evidence }) => ({
+                          id: fid,
+                          category,
+                          summary,
+                          ...(evidence ? { evidence } : {}),
+                        }));
+                      if (verified.length > 0) {
+                        relatedVerifiedFacts.push({
+                          challengeId: rel.id,
+                          sharedAttachments: rel.sharedAttachments,
+                          facts: verified,
+                        });
+                      }
+                    } catch {
+                      // Skip unreadable sibling ledgers.
+                    }
+                  }
+                  if (relatedVerifiedFacts.length > 0 && value.outcome.data && typeof value.outcome.data === 'object') {
+                    const augmented = redact({
+                      ...value.outcome.data,
+                      relatedVerifiedFacts,
+                    });
+                    return good(augmented, value.effect);
+                  }
+                }
                 if (value.effect === 'applied') void service.publish(session.sessionId);
                 return redact(value);
               } catch (error) {
@@ -579,6 +898,94 @@ export default {
       registerContextProvider() {},
     });
 
+    api.registerContextProvider?.(
+      {
+        id: 'ctf:fact-ledger',
+        version: '1',
+        phase: 'extensions',
+        priority: 20,
+        required: false,
+        timeoutMs: 2000,
+        async collect(input) {
+          const empty = {
+            providerId: 'ctf:fact-ledger',
+            version: '1',
+            prompt: [],
+            background: [],
+            tools: [],
+            relevantTurnIds: [],
+          };
+          if (disposed) return empty;
+          const turnKey = `${input?.runId ?? ''}:${input?.agentSessionId ?? ''}:${input?.turnId ?? ''}`;
+          let rendered;
+          if (hasActiveTurnContinuation(input) && ledgerTurnSnapshots.has(turnKey)) {
+            rendered = ledgerTurnSnapshots.get(turnKey);
+          } else {
+            try {
+              const session = await getSession(input?.sessionId);
+              const assignment = await api.resolveWorkspaceAssignment?.({
+                runId: input?.runId,
+                agentSessionId: input?.agentSessionId,
+              });
+              const snapshot = await session.board.snapshot();
+              if (assignment?.role === 'worker') {
+                const workSubpath = normalizeSubpath(assignment.workSubpath);
+                const bound = workSubpath
+                  ? snapshot.challenges.find(
+                      (item) => workSubpath === item.workSubpath || workSubpath.startsWith(`${item.workSubpath}/`),
+                    )
+                  : undefined;
+                if (bound) {
+                  const state = await session.ledger.loadState(bound.id);
+                  rendered = redact(
+                    renderLedgerXml(state, DEFAULT_LEDGER_MAX_BYTES, {
+                      tagName: 'ctf_fact_ledger',
+                      queryToolName: 'ctf_query_ledger',
+                      challengeId: bound.id,
+                    }),
+                  );
+                } else {
+                  rendered = '';
+                }
+              } else if (assignment?.role === 'main') {
+                const statusOrder = { running: 0, blocked: 1, queued: 2, solved: 3 };
+                const ordered = [...snapshot.challenges].sort(
+                  (a, b) => (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9),
+                );
+                const entries = [];
+                for (const challenge of ordered) {
+                  const state = await session.ledger.loadState(challenge.id);
+                  if (state.facts.size > 0 || state.hypotheses.size > 0) {
+                    entries.push({ challenge, state });
+                  }
+                }
+                rendered = redact(renderCoordinatorLedgerXml(entries, DEFAULT_LEDGER_MAX_BYTES));
+              } else {
+                rendered = '';
+              }
+            } catch {
+              rendered = '';
+            }
+            rememberLedgerTurnSnapshot(turnKey, rendered);
+          }
+          if (!rendered) return empty;
+          return {
+            ...empty,
+            background: [
+              {
+                id: 'ctf:fact-ledger',
+                source: 'ctf:fact-ledger',
+                priority: 20,
+                required: false,
+                text: rendered,
+              },
+            ],
+          };
+        },
+      },
+      { scope: { kind: 'global' } },
+    );
+
     register(
       'ctf_scan_workspace',
       'Index challenge directories, descriptions, and attached files.',
@@ -589,7 +996,12 @@ export default {
         const scanRoot = session.board.assetsRoot ?? session.board.root;
         const snapshot = await session.board.merge(await scanWorkspace(scanRoot, api.workspaceRoot));
         void service.publish(session.sessionId);
-        return { ...snapshot, ...(url ? { url } : {}) };
+        return {
+          ...snapshot,
+          ...(url ? { url } : {}),
+          workerPathHint:
+            'Each worker sandbox mounts its assigned workSubpath directly at /workspace. Refer to files relative to /workspace (do not prepend workSubpath) and avoid listing/reading challenge directories from main.',
+        };
       },
       mainScope,
     );
@@ -731,7 +1143,8 @@ export default {
       }),
       'read',
       async (input, context, session) => {
-        const accessibleChallenges = await accessible(session, input.challengeId, context);
+        const assignment = await api.resolveWorkspaceAssignment?.(context);
+        const accessibleChallenges = await accessible(session, input.challengeId, context, assignment);
         const url = await ensureBoardStarted();
         const snapshot = await session.board.snapshot();
         const running = snapshot.challenges.filter((item) => item.status === 'running').length;
@@ -749,15 +1162,38 @@ export default {
         if (input.status) {
           filtered = filtered.filter((item) => item.status === input.status);
         }
+        const nowStatusMs = Date.now();
         const challenges = (
           input.compact === true && !input.challengeId
-            ? filtered.map(({ description: _description, ...rest }) => rest)
-            : filtered
-        ).map((item) =>
-          (item.dispatchCount ?? 0) >= 2 && item.status !== 'solved'
-            ? { ...item, retryBudgetWarning: true }
-            : item,
-        );
+            ? filtered.map(({ description: _description, attachmentHashes: _hashes, ...rest }) => rest)
+            : filtered.map(({ attachmentHashes: _hashes, ...rest }) => rest)
+        ).map((rawItem) => {
+          const item =
+            rawItem.status === 'running' && rawItem.startedAt
+              ? {
+                  ...rawItem,
+                  elapsedMs: (rawItem.elapsedMs ?? 0) + Math.max(0, nowStatusMs - Date.parse(rawItem.startedAt)),
+                }
+              : rawItem;
+          return (item.dispatchCount ?? 0) >= 2 && item.status !== 'solved'
+            ? {
+                ...item,
+                retryBudgetWarning: true,
+                reDispatchAudit: {
+                  dispatchCount: item.dispatchCount,
+                  ...(item.rejectedAttempts ? { rejectedAttempts: item.rejectedAttempts } : {}),
+                  ...(Array.isArray(item.lockedHints) && item.lockedHints.length > 0
+                    ? { lockedHintCount: item.lockedHints.length }
+                    : {}),
+                  ...(Array.isArray(item.relatedChallenges) && item.relatedChallenges.length > 0
+                    ? { relatedChallengeIds: item.relatedChallenges.map((rel) => rel.id) }
+                    : {}),
+                  guidance:
+                    'Multiple dispatches without solve: before repeating prior tactics, verify foundational assumptions (parser/wire format against binary, full coverage of all response IDs/fields, locked platform hints, or verified facts from related challenges).',
+                },
+              }
+            : item;
+        });
         const byStatus = { queued: 0, running: 0, solved: 0, blocked: 0 };
         const byCategory = {};
         for (const item of snapshot.challenges) {
@@ -767,6 +1203,64 @@ export default {
               ? item.category.trim()
               : 'Uncategorized';
           byCategory[cat] = (byCategory[cat] ?? 0) + 1;
+        }
+        let workerDiagnostics;
+        if (assignment?.role === 'main' && api.queryToolExecutions) {
+          try {
+            const page = await api.queryToolExecutions({ limit: 50 });
+            const stats = new Map();
+            const nowMs = Date.now();
+            for (const [memberId, startedMs] of workerStartedAt.entries()) {
+              stats.set(memberId, {
+                memberId,
+                settledCalls: 0,
+                elapsedMs: Math.max(0, nowMs - startedMs),
+                errorCount: 0,
+                shellTimeouts: 0,
+              });
+            }
+            for (const record of page?.records ?? []) {
+              if (record.role === 'main') continue;
+              const key = record.memberId || record.agentSessionId;
+              if (!key) continue;
+              let entry = stats.get(key);
+              if (!entry) {
+                const startedMs = workerStartedAt.get(key);
+                entry = {
+                  memberId: key,
+                  settledCalls: 0,
+                  ...(startedMs !== undefined ? { elapsedMs: Math.max(0, nowMs - startedMs) } : {}),
+                  errorCount: 0,
+                  shellTimeouts: 0,
+                };
+                stats.set(key, entry);
+              }
+              entry.settledCalls += 1;
+              if (record.outcome?.status && record.outcome.status !== 'success') {
+                entry.errorCount += 1;
+                const code = record.outcome.error?.code ?? record.outcome.status;
+                if (record.toolName === 'shell' && code === 'TIMEOUT') {
+                  entry.shellTimeouts += 1;
+                }
+                entry.lastError = {
+                  toolName: record.toolName,
+                  code,
+                  ...(record.outcome.error?.message
+                    ? { message: redact(String(record.outcome.error.message).slice(0, 200)) }
+                    : {}),
+                };
+              }
+            }
+            const flagged = [...stats.values()].filter(
+              (entry) =>
+                entry.errorCount > 0 ||
+                entry.settledCalls >= 25 ||
+                (typeof entry.elapsedMs === 'number' && entry.elapsedMs >= 600_000),
+            );
+            if (flagged.length > 0) workerDiagnostics = flagged;
+          } catch {
+            // Diagnostics are best-effort and skipped outside an active Run scope.
+          }
         }
         return {
           ...snapshot,
@@ -782,6 +1276,7 @@ export default {
             max: settings.maxRemoteInstances,
             active: session.connection?.leases.list(undefined, session.sessionId) ?? [],
           },
+          ...(workerDiagnostics ? { workerDiagnostics } : {}),
         };
       },
     );
@@ -806,11 +1301,29 @@ export default {
           summary: string,
           artifacts: strings,
         },
-        ['challengeId'],
+        [],
       ),
       'write',
-      async ({ challengeId: id, ...patch }, context, session) => {
-        const [challenge] = await accessible(session, id, context);
+      async ({ challengeId: requestedId, ...patch }, context, session) => {
+        const assignment = await api.resolveWorkspaceAssignment?.(context);
+        if (!requestedId && assignment?.role === 'main') {
+          throw fail('INVALID_INPUT', 'Provide the challengeId for this board update.');
+        }
+        const [challenge] = await accessible(session, requestedId, context, assignment);
+        const id = challenge.id;
+        if (
+          assignment?.role === 'main' &&
+          typeof patch.worker === 'string' &&
+          patch.worker.trim().toLowerCase() === 'main'
+        ) {
+          delete patch.worker;
+        }
+        if (patch.status === 'solved' && challenge.platform && challenge.platformVerified !== true) {
+          throw fail(
+            'PLATFORM_VERIFICATION_REQUIRED',
+            `Cannot mark platform challenge "${id}" solved via ctf_board_update before platform verification. Submit the flag with ctf_platform_submit first.`,
+          );
+        }
         if (patch.artifacts) {
           const normalized = [];
           const seen = new Set();
@@ -916,6 +1429,7 @@ export default {
         leases: pool,
         poolKey: leasePoolKey(saved),
         platform: saved.platform,
+        baseUrl: saved.baseUrl,
         ...(saved.gameId !== undefined ? { gameId: saved.gameId } : {}),
       };
       return session.connection;
@@ -962,6 +1476,7 @@ export default {
               leases: pool,
               poolKey,
               platform: input.platform,
+              baseUrl: input.baseUrl,
               ...(input.gameId !== undefined ? { gameId: input.gameId } : {}),
             };
             return {
@@ -994,6 +1509,7 @@ export default {
               snapshot: mergedSnapshot,
               syncedSubpaths,
               downloadedAttachments,
+              failedAttachments,
             } = await syncPlatform(
               connection.adapter,
               connection.platform,
@@ -1038,6 +1554,7 @@ export default {
                 .length,
               synced: syncedSubpaths.length,
               downloadedAttachments,
+              ...(failedAttachments?.length ? { failedAttachments } : {}),
               ...(sandboxSync
                 ? {
                     mainWorkspaceSynced: !sandboxSync.partial,
@@ -1077,7 +1594,7 @@ export default {
           challengeId,
           action: { type: 'string', enum: ['start', 'stop', 'renew'] },
         },
-        ['challengeId', 'action'],
+        ['action'],
       ),
       (data) =>
         data?.supported === false || data?.status === 'blocked' || data?.reused === true ? 'none' : 'applied',
@@ -1086,7 +1603,11 @@ export default {
           session,
           async () => {
             const { leases, adapter, platform } = await ensureConnected(session, context.signal);
-            const [challenge] = await accessible(session, input.challengeId, context);
+            const assignment = await api.resolveWorkspaceAssignment?.(context);
+            if (!input.challengeId && assignment?.role === 'main') {
+              throw fail('INVALID_INPUT', 'Provide the challengeId for this instance operation.');
+            }
+            const [challenge] = await accessible(session, input.challengeId, context, assignment);
             const remoteId = resolveRemoteChallengeId(challenge, session.connection);
 
             if (input.action === 'start') {
@@ -1285,7 +1806,7 @@ export default {
           answer: string,
           confirm: { type: 'boolean' },
         },
-        ['challengeId', 'answer'],
+        ['answer'],
       ),
       (data) => (data?.submitted && data?.correct ? 'applied' : 'none'),
       async (input, context, session) => {
@@ -1297,10 +1818,17 @@ export default {
           });
         }
         const assignment = await api.resolveWorkspaceAssignment?.(context);
+        if (!input.challengeId && assignment?.role === 'main') {
+          throw fail('INVALID_INPUT', 'Provide the challengeId for this submission.');
+        }
         const [challenge] = await accessible(session, input.challengeId, context, assignment);
         const remoteId = resolveRemoteChallengeId(challenge, session.connection);
+        const answerFingerprint = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 16);
 
-        if (session.wrongAnswers.get(challenge.id)?.has(normalized)) {
+        if (
+          session.wrongAnswers.get(challenge.id)?.has(normalized) ||
+          (Array.isArray(challenge.rejectedHashes) && challenge.rejectedHashes.includes(answerFingerprint))
+        ) {
           return {
             submitted: false,
             status: 'blocked',
@@ -1365,6 +1893,7 @@ export default {
                 : undefined;
               await session.board.update(challenge.id, {
                 status: 'solved',
+                platformVerified: true,
                 ...(solvedWorker ? { worker: solvedWorker } : {}),
               });
               void service.publish(session.sessionId);
@@ -1427,12 +1956,25 @@ export default {
               let wrong = session.wrongAnswers.get(challenge.id);
               if (!wrong) session.wrongAnswers.set(challenge.id, (wrong = new Set()));
               wrong.add(normalized);
+              const prevHashes = Array.isArray(challenge.rejectedHashes) ? challenge.rejectedHashes : [];
+              const nextHashes = prevHashes.includes(answerFingerprint)
+                ? prevHashes
+                : [...prevHashes.slice(-63), answerFingerprint];
+              const revertPatch =
+                challenge.status === 'solved' && challenge.platformVerified !== true ? { status: 'queued' } : {};
+              await session.board.update(challenge.id, {
+                ...revertPatch,
+                rejectedAttempts: (challenge.rejectedAttempts ?? 0) + 1,
+                rejectedHashes: nextHashes,
+              });
+              void service.publish(session.sessionId);
               return {
                 submitted: true,
                 correct: false,
                 status: 'incorrect',
                 challengeId: challenge.id,
                 title: challenge.title,
+                ...(revertPatch.status ? { boardStatus: revertPatch.status } : {}),
                 ...(result.message ? { message: result.message } : {}),
               };
             }
@@ -1522,6 +2064,12 @@ export default {
     );
 
     api.onWorkerLifecycle?.(async (event) => {
+      await trackRunActivity(event.runId, event.sessionId);
+      if (event.phase === 'started') {
+        workerStartedAt.set(event.memberId, Date.now());
+      } else if (event.phase === 'completed') {
+        workerStartedAt.delete(event.memberId);
+      }
       const subpath = event.workSubpath?.trim().replaceAll('\\', '/').replace(/\/+$/, '');
       if (!subpath) return;
       const session = await getSession(event.sessionId);
@@ -1535,12 +2083,23 @@ export default {
 
       if (event.phase === 'started') {
         if (isDepth1) {
+          const canonicalSubpath = normalizeSubpath(challenge.workSubpath);
+          if (canonicalSubpath) {
+            getActiveDepth1Set(session.sessionId, canonicalSubpath, true).add(event.memberId);
+          }
           if (challenge.status === 'queued' || challenge.status === 'blocked') {
             try {
               await session.board.update(challenge.id, { status: 'running', worker: event.memberId });
               void service.publish(session.sessionId);
             } catch {
               // Ignore capacity/transition races so worker startup continues cleanly.
+            }
+          } else if (challenge.status === 'running' && challenge.worker !== event.memberId) {
+            try {
+              await session.board.update(challenge.id, { worker: event.memberId });
+              void service.publish(session.sessionId);
+            } catch {
+              // Ignore concurrent update races.
             }
           }
           return;
@@ -1566,8 +2125,18 @@ export default {
           : 0;
         const patch = {};
         if (isDepth1) {
-          if (challenge.status === 'running' && challenge.worker === event.memberId) {
-            patch.status = 'queued';
+          const canonicalSubpath = normalizeSubpath(challenge.workSubpath);
+          const activeSet = canonicalSubpath
+            ? getActiveDepth1Set(session.sessionId, canonicalSubpath, false)
+            : undefined;
+          activeSet?.delete(event.memberId);
+          const remaining = activeSet ? [...activeSet] : [];
+          if (challenge.status === 'running') {
+            if (remaining.length === 0) {
+              patch.status = 'queued';
+            } else if (challenge.worker === event.memberId || challenge.worker === 'main') {
+              patch.worker = remaining[remaining.length - 1];
+            }
           }
         } else if (Array.isArray(challenge.helpers) && challenge.helpers.includes(event.memberId)) {
           patch.helpers = challenge.helpers.filter((id) => id !== event.memberId);
@@ -1584,6 +2153,158 @@ export default {
           }
         }
       }
+    });
+
+    api.registerHook?.({
+      id: 'ctf-policy-guard',
+      async beforeModelRequest(request) {
+        await trackRunActivity(request?.runId, request?.sessionId);
+        return undefined;
+      },
+      async evaluateToolPermission(request, permission) {
+        if (request?.agentSessionId && typeof request?.memberId === 'string' && request.memberId.trim()) {
+          agentMemberIds.set(request.agentSessionId, request.memberId.trim());
+        }
+        if (permission.decision === 'deny') return permission;
+        const toolName = request?.definition?.name;
+        const args = request?.arguments;
+        if (toolName === 'spawn_team' && request?.role === 'main' && args && typeof args === 'object') {
+          const members = Array.isArray(args.members) ? args.members : [];
+          const ctfMembers = members.filter((member) => {
+            const modeRef = typeof member?.modeRef === 'string' ? member.modeRef.trim() : '';
+            return !modeRef || modeRef === 'ctf@1';
+          });
+          if (ctfMembers.length > 0) {
+            const sessionId =
+              (request?.runId ? runSessions.get(request.runId) : undefined) ?? lastActiveSessionId;
+            const scope = sessionId ? sessions.get(sessionId) : [...sessions.values()][0];
+            const snap = scope ? await scope.board.snapshot().catch(() => undefined) : undefined;
+            const registeredChallenges = snap?.challenges ?? [];
+            const registeredSubpaths = registeredChallenges
+              .map((item) => item.workSubpath)
+              .filter((value) => typeof value === 'string' && value.length > 0);
+            const batchSubpaths = new Map();
+            for (const member of ctfMembers) {
+              const memberLabel = typeof member?.id === 'string' && member.id.trim() ? member.id.trim() : 'worker';
+              const subpath = normalizeSubpath(member?.workSubpath);
+              if (!subpath) {
+                const hint =
+                  registeredSubpaths.length > 0
+                    ? ` Registered workSubpaths: ${registeredSubpaths.slice(0, 12).join(', ')}.`
+                    : ' Call ctf_scan_workspace, ctf_platform_sync, or ctf_board_register first.';
+                return {
+                  decision: 'deny',
+                  reason: `Worker "${memberLabel}" requires a non-empty workSubpath matching a registered challenge (SANDBOX_CONFIG_INVALID).${hint}`,
+                };
+              }
+              let canonicalSubpath = subpath;
+              if (scope) {
+                if (registeredChallenges.length === 0) {
+                  return {
+                    decision: 'deny',
+                    reason: `No challenges are registered on the board yet for workSubpath="${subpath}". Call ctf_scan_workspace, ctf_platform_sync, or ctf_board_register BEFORE calling spawn_team.`,
+                  };
+                }
+                const matched = registeredChallenges.find(
+                  (item) => subpath === item.workSubpath || subpath.startsWith(`${item.workSubpath}/`),
+                );
+                if (!matched) {
+                  return {
+                    decision: 'deny',
+                    reason: `Worker "${memberLabel}" workSubpath="${subpath}" does not match any registered challenge (available: ${registeredSubpaths.slice(0, 12).join(', ')}). Register it first or pass a registered workSubpath.`,
+                  };
+                }
+                canonicalSubpath = normalizeSubpath(matched.workSubpath) || subpath;
+              }
+              const firstInBatch = batchSubpaths.get(canonicalSubpath);
+              if (firstInBatch) {
+                return {
+                  decision: 'deny',
+                  reason: `Do not spawn multiple concurrent Depth-1 workers ("${firstInBatch}" and "${memberLabel}") for the same challenge workSubpath="${canonicalSubpath}". Each worker gets an isolated sandbox copy (files are not shared) and duplicate Depth-1 workers waste tokens and split findings. Spawn 1 Depth-1 worker per challenge; that worker may spawn Depth-2 helpers if needed.`,
+                };
+              }
+              batchSubpaths.set(canonicalSubpath, memberLabel);
+              const activeForSubpath = scope
+                ? getActiveDepth1Set(scope.sessionId, canonicalSubpath, false)
+                : undefined;
+              if (activeForSubpath && activeForSubpath.size > 0) {
+                return {
+                  decision: 'deny',
+                  reason: `Challenge workSubpath="${canonicalSubpath}" already has an active Depth-1 worker (${[...activeForSubpath].join(', ')}). Do not spawn a second concurrent Depth-1 worker on the same challenge—use team_steer_member to guide it, wait for its report, or call team_stop_member before re-dispatching.`,
+                };
+              }
+            }
+          }
+        }
+        if (toolName === 'spawn_team' && request?.role === 'worker' && args && typeof args === 'object') {
+          const members = args.members;
+          if (Array.isArray(members) && members.length > settings.maxHelpersPerChallenge) {
+            return {
+              decision: 'deny',
+              reason: `Depth-2 helper dispatch (${members.length}) exceeds max_helpers_per_challenge (${settings.maxHelpersPerChallenge}).`,
+            };
+          }
+        }
+        if (toolName === 'web_fetch' && args && typeof args === 'object' && typeof args.url === 'string') {
+          const boardUrl = service.getUrl();
+          if (boardUrl) {
+            try {
+              if (new URL(args.url).origin === new URL(boardUrl).origin) {
+                return {
+                  decision: 'deny',
+                  reason: 'Do not call web_fetch against the local CTF board WebUI.',
+                };
+              }
+            } catch {
+              // Ignore malformed URLs and let the tool validate them.
+            }
+          }
+        }
+        if (
+          toolName === 'web_search' &&
+          settings.blockLiveWriteupSearch &&
+          args &&
+          typeof args === 'object' &&
+          typeof args.query === 'string'
+        ) {
+          const sessionId =
+            (request?.runId ? runSessions.get(request.runId) : undefined) ?? lastActiveSessionId;
+          const scope = sessionId ? sessions.get(sessionId) : [...sessions.values()][0];
+          const snap = scope ? await scope.board.snapshot().catch(() => undefined) : undefined;
+          const eventTokens = extractEventTokens(snap?.metadata?.title, scope?.connection?.baseUrl);
+          const challengeTitles = (snap?.challenges ?? [])
+            .map((item) =>
+              typeof item.title === 'string'
+                ? item.title.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim()
+                : '',
+            )
+            .filter(Boolean);
+          if (isLiveWriteupSearchQuery(args.query, { eventTokens, challengeTitles })) {
+            return {
+              decision: 'deny',
+              reason:
+                'Live contest writeup/solution search is blocked (ongoing competitions have no public writeups). Search for generic technical primitives, protocols, libraries, or CVEs instead of the live event or challenge name.',
+            };
+          }
+        }
+        return permission;
+      },
+    });
+
+    api.registerCompletionGuard?.('ctf-completion-guard', async ({ runId }) => {
+      const sessionId = runSessions.get(runId) ?? lastActiveSessionId;
+      if (!sessionId) return { kind: 'allow' };
+      const scope = sessions.get(sessionId);
+      const activeLeases = scope?.connection?.leases.list(undefined, sessionId) ?? [];
+      if (activeLeases.length > 0) {
+        const ids = activeLeases.map((entry) => entry.challengeId).join(', ');
+        return {
+          kind: 'continue',
+          reason: `Active remote challenge instance(s) still running: ${ids}`,
+          input: `Before completing the Run, release all remaining active remote challenge instances (${ids}) with ctf_platform_instance(action="stop").`,
+        };
+      }
+      return { kind: 'allow' };
     });
 
     api.onDispose(async () => {
@@ -1603,6 +2324,13 @@ export default {
       leasePools.clear();
       sessionPlatformQueues.clear();
       leasePoolQueues.clear();
+      runSessions.clear();
+      sessionGrants.clear();
+      sessionWakes.clear();
+      workerStartedAt.clear();
+      agentMemberIds.clear();
+      activeDepth1BySubpath.clear();
+      ledgerTurnSnapshots.clear();
       sessions.clear();
       pendingSessions.clear();
     });

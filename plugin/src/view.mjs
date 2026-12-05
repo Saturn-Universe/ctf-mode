@@ -438,7 +438,10 @@ function element(tag, text, className) {
 }
 
 function challengeElapsed(item, now = Date.now()) {
-  return item?.status === 'running' && item.startedAt ? now - Date.parse(item.startedAt) : item?.elapsedMs;
+  if (item?.status === 'running' && item.startedAt) {
+    return (item.elapsedMs ?? 0) + Math.max(0, now - Date.parse(item.startedAt));
+  }
+  return item?.elapsedMs;
 }
 
 function formatElapsed(elapsed) {

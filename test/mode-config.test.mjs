@@ -83,11 +83,11 @@ const modeText = await readFile(path.join(repo, 'mode.toml'), 'utf8');
 const sections = parseSections(modeText);
 const MODE = 'modes."ctf@1"';
 
-it('declares Mode Bundle v1 metadata targeting Saturn >= 0.1.3-dev.2', () => {
+it('declares Mode Bundle v1 metadata targeting Saturn >= 0.1.3-dev.10', () => {
   assert.equal(num(read(sections, 'bundle', 'schema_version')), 1);
   assert.equal(strip(read(sections, 'bundle', 'name')), 'ctf-mode');
-  assert.equal(strip(read(sections, 'bundle', 'version')), '0.3.0');
-  assert.equal(strip(read(sections, 'bundle', 'min_saturn_version')), '0.1.3-dev.2');
+  assert.equal(strip(read(sections, 'bundle', 'version')), '0.4.0');
+  assert.equal(strip(read(sections, 'bundle', 'min_saturn_version')), '0.1.3-dev.10');
   assert.equal(strip(read(sections, 'bundle', 'license')), 'AGPL-3.0-only');
   assert.equal(strip(read(sections, 'bundle', 'homepage')), 'https://github.com/Saturn-Universe/ctf-mode');
   assert.equal(flag(read(sections, MODE, 'remote_write')), false);
@@ -130,11 +130,17 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['main.md'].includes('SANDBOX_CONFIG_INVALID'));
   assert.ok(promptContents['main.md'].includes('web_fetch'));
   assert.ok(promptContents['main.md'].includes('<available_skills>'));
+  assert.ok(promptContents['main.md'].includes('ask_operator'));
+  assert.ok(promptContents['main.md'].includes('never bundle multiple unrelated challenges'));
+  assert.ok(promptContents['main.md'].includes('workerDiagnostics'));
+  assert.ok(promptContents['main.md'].includes('<ctf_fact_ledger>'));
+  assert.ok(promptContents['main.md'].includes('modelOutput'));
   assert.ok(promptContents['main.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
   assert.ok(!promptContents['main.md'].includes('WSL2'));
   for (const ref of ['wiki-query@1', 'wiki-build@1', 'wiki-verify@1', 'wiki-dream@1']) {
     assert.ok(promptContents['main.md'].includes(ref), `main.md must reference ${ref}`);
   }
+  assert.ok(promptContents['worker.md'].includes('<ctf_fact_ledger>'));
   assert.ok(promptContents['worker.md'].includes('wiki-query@1'));
   assert.ok(promptContents['worker.md'].includes('team_notify_parent'));
   assert.ok(promptContents['worker.md'].includes('team_steer_member'));
@@ -148,6 +154,8 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
     assert.ok(promptContents['worker.md'].includes(tool), `worker.md must mention ${tool}`);
   }
+  assert.ok(promptContents['worker.md'].includes('timeout N'));
+  assert.ok(promptContents['worker.md'].includes('ask_operator'));
   assert.ok(promptContents['worker.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
   assert.ok(!promptContents['worker.md'].includes('WSL2'));
 });

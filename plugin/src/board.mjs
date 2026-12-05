@@ -1,6 +1,48 @@
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+
+const MIN_SHARED_ATTACHMENT_BYTES = 64;
+const MAX_HASHED_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+export function computeRelatedChallenges(challenges) {
+  const byHash = new Map();
+  for (const item of challenges) {
+    const hashes = item?.attachmentHashes;
+    if (!hashes || typeof hashes !== 'object') continue;
+    for (const [relPath, digest] of Object.entries(hashes)) {
+      if (typeof digest !== 'string' || !digest) continue;
+      let entries = byHash.get(digest);
+      if (!entries) byHash.set(digest, (entries = []));
+      entries.push({ id: item.id, name: path.posix.basename(String(relPath).replaceAll('\\', '/')) });
+    }
+  }
+  const mapByChallenge = new Map();
+  for (const entries of byHash.values()) {
+    const uniqueIds = new Set(entries.map((entry) => entry.id));
+    if (uniqueIds.size < 2) continue;
+    for (const source of entries) {
+      let peerMap = mapByChallenge.get(source.id);
+      if (!peerMap) mapByChallenge.set(source.id, (peerMap = new Map()));
+      for (const peer of entries) {
+        if (peer.id === source.id) continue;
+        let files = peerMap.get(peer.id);
+        if (!files) peerMap.set(peer.id, (files = new Set()));
+        files.add(peer.name);
+      }
+    }
+  }
+  for (const item of challenges) {
+    const peerMap = mapByChallenge.get(item.id);
+    if (peerMap && peerMap.size > 0) {
+      item.relatedChallenges = [...peerMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, files]) => ({ id, sharedAttachments: [...files].sort() }));
+    } else {
+      delete item.relatedChallenges;
+    }
+  }
+}
 
 export const STATUSES = ['queued', 'running', 'solved', 'blocked'];
 const transitions = {
@@ -127,6 +169,16 @@ export async function scanWorkspace(root, extraUserRoot) {
         .map((file) => file.name)
         .sort();
       const descriptionFile = descriptionNames.find((name) => files.includes(name));
+      const attachments = files.filter((file) => file !== descriptionFile);
+      const attachmentHashes = {};
+      for (const file of attachments) {
+        const full = path.join(directory, file);
+        const stat = await inspect(full);
+        if (stat?.isFile() && stat.size >= MIN_SHARED_ATTACHMENT_BYTES && stat.size <= MAX_HASHED_ATTACHMENT_BYTES) {
+          const bytes = await readFile(full);
+          attachmentHashes[file] = createHash('sha256').update(bytes).digest('hex');
+        }
+      }
       seenIds.add(entry.name);
       items.push({
         id: entry.name,
@@ -138,7 +190,8 @@ export async function scanWorkspace(root, extraUserRoot) {
               description: await readDescription(path.join(directory, descriptionFile)),
             }
           : {}),
-        attachments: files.filter((file) => file !== descriptionFile),
+        attachments,
+        ...(Object.keys(attachmentHashes).length > 0 ? { attachmentHashes } : {}),
       });
     }
   };
@@ -258,6 +311,18 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
           title: item.platform ? item.title : (existing?.title ?? item.title),
           status: item.status === 'solved' ? 'solved' : (existing?.status ?? 'queued'),
         };
+        if (item.platform && item.status === 'solved') {
+          merged.platformVerified = true;
+        }
+        if (item.platform && !item.lockedHints) {
+          delete merged.lockedHints;
+        }
+        if (item.attachments === undefined && existing?.attachments !== undefined) {
+          merged.attachments = existing.attachments;
+        }
+        if (item.attachmentHashes === undefined && existing?.attachmentHashes !== undefined) {
+          merged.attachmentHashes = existing.attachmentHashes;
+        }
         if (!item.descriptionFile) {
           delete merged.descriptionFile;
           delete merged.description;
@@ -265,6 +330,7 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
         byId.set(item.id, merged);
       }
       board.challenges = [...byId.values()];
+      computeRelatedChallenges(board.challenges);
     });
   }
 
@@ -292,9 +358,10 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
             )
               throw fail('BOARD_SLOTS_FULL', 'All active challenge slots are in use.');
             challenge.startedAt = new Date().toISOString();
-            if (patch.elapsedMs === undefined) challenge.elapsedMs = 0;
+            if (patch.elapsedMs === undefined && challenge.elapsedMs === undefined) challenge.elapsedMs = 0;
           } else if (challenge.status === 'running' && challenge.startedAt && patch.elapsedMs === undefined) {
-            challenge.elapsedMs = Date.now() - Date.parse(challenge.startedAt);
+            const delta = Math.max(0, Date.now() - Date.parse(challenge.startedAt));
+            challenge.elapsedMs = (challenge.elapsedMs ?? 0) + delta;
           }
         }
         if (patch.helpers && patch.helpers.length > settings.maxHelpersPerChallenge)
@@ -306,8 +373,12 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
           let count = typeof challenge.dispatchCount === 'number' ? challenge.dispatchCount : history.length;
           if (nextWorker) {
             if (!history.includes(nextWorker)) {
+              const attachingToUnassignedRun =
+                challenge.status === 'running' && !challenge.worker && history.length === 0 && count === 1;
               history.push(nextWorker);
-              count = Math.max(count + 1, history.length);
+              count = attachingToUnassignedRun
+                ? Math.max(count, history.length)
+                : Math.max(count + 1, history.length);
             }
           } else if (patch.status === 'running' && challenge.status !== 'running') {
             count += 1;

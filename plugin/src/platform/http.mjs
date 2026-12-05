@@ -1,9 +1,10 @@
 import { fail, safeSegment } from '../board.mjs';
 
 const captcha =
-  /(?:g-recaptcha|h-captcha|cf-turnstile|captcha.{0,24}(?:required|failed|invalid)|token\s+validation\s+failed|verify (?:that )?you are human)/i;
+  /(?:g-recaptcha|h-captcha|cf-turnstile|just a moment|attention required|captcha.{0,24}(?:required|failed|invalid)|token\s+validation\s+failed|verify (?:that )?you are human)/i;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const maxAttachmentBytes = 64 * 1024 * 1024;
+const maxDownloadRedirects = 5;
 
 export function createTransport(baseUrl, auth, registerSecret, fetcher = fetch) {
   for (const value of [auth.token, auth.cookie, auth.password]) {
@@ -177,7 +178,83 @@ export function createTransport(baseUrl, auth, registerSecret, fetcher = fetch) 
   }
 
   async function download(resource, headers, signal, { method = 'GET', body } = {}) {
-    const response = await request(resource.url, { method, headers, body, signal });
+    let currentUrl = resource.url instanceof URL ? resource.url : new URL(resource.url, base);
+    let currentMethod = method;
+    let currentBody = body;
+    let response;
+    for (let hop = 0; hop <= maxDownloadRedirects; hop++) {
+      const sameOrigin = currentUrl.origin === base.origin;
+      const requestHeaders = new Headers(sameOrigin ? headers : undefined);
+      if (sameOrigin) {
+        const cookieHeader = cookieHeaderFor(currentUrl.pathname);
+        if (cookieHeader) requestHeaders.set('cookie', cookieHeader);
+      } else {
+        requestHeaders.delete('authorization');
+        requestHeaders.delete('cookie');
+      }
+      try {
+        const timeout = AbortSignal.timeout(20_000);
+        response = await fetcher(currentUrl, {
+          method: currentMethod,
+          headers: requestHeaders,
+          body: currentBody,
+          redirect: 'manual',
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        });
+      } catch {
+        throw fail('PLATFORM_UNREACHABLE', 'Unable to contact the platform.');
+      }
+      if (sameOrigin) {
+        for (const header of response.headers.getSetCookie()) {
+          registerSecret(header);
+          saveSetCookie(header);
+        }
+      }
+      if (redirectStatuses.has(response.status)) {
+        const location = response.headers.get('location');
+        await response.body?.cancel();
+        if (!location || hop === maxDownloadRedirects) {
+          throw fail('PLATFORM_REDIRECT', 'Attachment download exceeded redirect limit.');
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw fail('PLATFORM_REDIRECT', 'Attachment download returned an invalid redirect URL.');
+        }
+        if (
+          !['http:', 'https:'].includes(nextUrl.protocol) ||
+          nextUrl.username ||
+          nextUrl.password ||
+          /\/login(?:\/|$)/iu.test(nextUrl.pathname)
+        ) {
+          throw fail(
+            'PLATFORM_REDIRECT',
+            'Unexpected redirect. Check the configured URL and session cookie.',
+          );
+        }
+        currentUrl = nextUrl;
+        if ([301, 302, 303].includes(response.status)) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+        }
+        continue;
+      }
+      if (!response.ok) {
+        const text = [400, 401, 403, 429, 451, 503].includes(response.status)
+          ? await response.text()
+          : (await response.body?.cancel(), '');
+        checkCaptcha(text, response.status);
+        throw Object.assign(
+          fail(
+            response.status === 401 ? 'PLATFORM_AUTH_FAILED' : 'PLATFORM_HTTP_ERROR',
+            `Platform attachment download returned HTTP ${response.status}.`,
+          ),
+          { status: response.status, ...(text ? { responseText: text } : {}) },
+        );
+      }
+      break;
+    }
     const bytes = [];
     let size = 0;
     const reader = response.body?.getReader();
@@ -200,7 +277,7 @@ export function createTransport(baseUrl, auth, registerSecret, fetcher = fetch) 
 }
 
 export function checkCaptcha(text, status) {
-  if ([403, 429].includes(status) || captcha.test(text))
+  if (status === 429 || captcha.test(text))
     throw fail(
       'PLATFORM_CAPTCHA_REQUIRED',
       'The platform requested verification. Use a valid Cookie or Token.',
@@ -281,9 +358,17 @@ export function normalizeContainerInfo(payload, action) {
   if (raw && typeof raw.container === 'object' && raw.container !== null) raw = raw.container;
   if (raw && typeof raw.result === 'object' && raw.result !== null) raw = raw.result;
 
-  const entryRaw = [raw?.entry, raw?.url, raw?.address, raw?.connect].find(
-    (value) => typeof value === 'string' && value.trim().length > 0,
-  );
+  const entryRaw = [
+    raw?.entry,
+    raw?.connectionInfo,
+    raw?.connection_info,
+    raw?.url,
+    raw?.address,
+    raw?.connect,
+    raw?.endpoint,
+    raw?.link,
+    raw?.target,
+  ].find((value) => typeof value === 'string' && value.trim().length > 0);
   let entry = entryRaw?.trim();
   const hostRaw = [raw?.host, raw?.ip, raw?.hostname, raw?.domain].find(
     (value) => typeof value === 'string' && value.trim().length > 0,
@@ -306,7 +391,13 @@ export function normalizeContainerInfo(payload, action) {
     entry = `${host}:${port}`;
   }
   const expiresAt = normalizeExpiresAt(
-    raw?.expectStopAt ?? raw?.expiresAt ?? raw?.expireTime ?? raw?.expiredAt ?? raw?.expires_at ?? raw?.exp,
+    raw?.expectStopAt ??
+      raw?.expiresAt ??
+      raw?.expireTime ??
+      raw?.expiredAt ??
+      raw?.expires_at ??
+      raw?.until ??
+      raw?.exp,
   );
 
   return {
