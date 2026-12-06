@@ -124,7 +124,9 @@ async function host(root, config = {}, options = {}) {
         syncWorkspaceSubpathsCalls.push([...subpaths]);
         return { synced: [...subpaths], skipped: [], partial: false };
       },
-      resolveSessionPaths: (sessionId) => resolvePluginSessionPaths(root, sessionId, 'ctf'),
+      resolveSessionPaths:
+        options.resolveSessionPaths ??
+        ((sessionId) => resolvePluginSessionPaths(root, sessionId, 'ctf')),
       onWorkerLifecycle: (listener) => {
         lifecycleListeners.add(listener);
         return () => lifecycleListeners.delete(listener);
@@ -3540,4 +3542,119 @@ it('keeps compact ctf_board_status bounded for large boards and guards against r
   );
   assert.equal(denyAfterRestart.decision, 'deny');
   assert.match(denyAfterRestart.reason, /fw-vm8-3/);
+});
+
+it('supports external compact-runtime-home session paths outside workspaceRoot while keeping containment checks', async () => {
+  const root = await workspace();
+  const externalDataRoot = await workspace();
+  await mkdir(path.join(root, 'Crypto', 'rsa1'), { recursive: true });
+  await writeFile(path.join(root, 'Crypto', 'rsa1', 'task.py'), 'print(1)\n', 'utf8');
+
+  const resolveExternalSessionPaths = (sessionId) => {
+    const sessionDir = path.join(externalDataRoot, 'sessions', sessionId);
+    return {
+      sessionDir,
+      assetsDir: path.join(sessionDir, 'assets'),
+      pluginDataDir: path.join(sessionDir, 'plugins', 'ctf'),
+    };
+  };
+
+  const a = await host(root, {}, { resolveSessionPaths: resolveExternalSessionPaths });
+
+  // Read-only status on a fresh session does not create directories prematurely
+  const emptyStatus = payload(await a.call('board_status', { compact: true }, 'main', 'sess-ext'));
+  assert.equal(emptyStatus.challenges.length, 0);
+  await assert.rejects(access(path.join(externalDataRoot, 'sessions', 'sess-ext')), { code: 'ENOENT' });
+
+  // Scan workspace + write board & ledger persist into external data root (not workspaceRoot/.saturn)
+  const scanned = payload(await a.call('scan_workspace', {}, 'main', 'sess-ext'));
+  assert.equal(scanned.challenges.length, 1);
+  assert.equal(scanned.challenges[0].id, 'Crypto--rsa1');
+  payload(
+    await a.call(
+      'record_fact',
+      { challengeId: 'Crypto--rsa1', category: 'target', confidence: 'verified', summary: 'RSA small e', evidence: 'task.py' },
+      'main',
+      'sess-ext',
+    ),
+  );
+
+  await access(path.join(externalDataRoot, 'sessions', 'sess-ext', 'plugins', 'ctf', 'board.json'));
+  await access(path.join(externalDataRoot, 'sessions', 'sess-ext', 'plugins', 'ctf', 'ledgers', 'Crypto--rsa1.jsonl'));
+  await assert.rejects(access(path.join(root, '.saturn')), { code: 'ENOENT' });
+
+  // Platform sync writes attachments into external assetsDir cleanly
+  const platformUrl = await mockHttp((req, res) => {
+    if (req.url === '/api/v1/challenges') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          success: true,
+          data: [{ id: 7, name: 'ext-pwn', category: 'PWN', value: 100 }],
+        }),
+      );
+    }
+    if (req.url === '/api/v1/challenges/7') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          success: true,
+          data: {
+            id: 7,
+            name: 'ext-pwn',
+            category: 'PWN',
+            value: 100,
+            description: 'External assets test',
+            files: ['/files/bin.elf'],
+          },
+        }),
+      );
+    }
+    if (req.url === '/files/bin.elf') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      return res.end(Buffer.from('ELF'.repeat(30)));
+    }
+    res.writeHead(404).end();
+  });
+  payload(
+    await a.call(
+      'platform_connect',
+      { platform: 'ctfd', baseUrl: platformUrl, auth: { token: 'ctfd-ext-token' } },
+      'main',
+      'sess-ext',
+    ),
+  );
+  const synced = payload(await a.call('platform_sync', { downloadAttachments: true }, 'main', 'sess-ext'));
+  assert.equal(synced.downloadedAttachments, 1);
+  await access(path.join(externalDataRoot, 'sessions', 'sess-ext', 'assets', 'ctfd-7', 'attachments', 'bin.elf'));
+  await a.stop();
+
+  // Restart host: WebUI discovers the persisted external session on disk automatically
+  const b = await host(root, {}, { resolveSessionPaths: resolveExternalSessionPaths });
+  const boardUrl = await b.boardReady;
+  const sessionsResp = await fetch(`${boardUrl}/api/sessions`);
+  assert.equal(sessionsResp.status, 200);
+  const sessionsBody = await sessionsResp.json();
+  assert.ok(sessionsBody.sessions.some((s) => s.id === 'sess-ext' && s.total === 2));
+
+  const boardResp = await fetch(`${boardUrl}/api/board?sessionId=sess-ext`);
+  assert.equal(boardResp.status, 200);
+  const boardBody = await boardResp.json();
+  assert.equal(boardBody.challenges.length, 2);
+
+  // Containment still rejects paths escaping the host-provided sessionDir
+  const escapingHost = await host(
+    root,
+    {},
+    {
+      resolveSessionPaths: (sessionId) => ({
+        sessionDir: path.join(externalDataRoot, 'sessions', sessionId),
+        assetsDir: path.join(externalDataRoot, 'sessions', sessionId, 'assets'),
+        pluginDataDir: path.join(externalDataRoot, 'sessions', sessionId, '..', 'escaped'),
+      }),
+    },
+  );
+  const escaped = await escapingHost.call('board_status', { compact: true }, 'main', 'sess-bad');
+  assert.equal(escaped.status, 'error');
+  assert.equal(escaped.error.code, 'INVALID_PATH');
 });

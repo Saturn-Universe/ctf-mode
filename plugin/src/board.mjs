@@ -342,12 +342,56 @@ async function readDescription(filename) {
   }
 }
 
-async function ensureContainedDir(root, candidate) {
-  const realRoot = await realpath(root);
-  const resolved = path.resolve(candidate);
+async function canonicalizeTarget(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = await realpath(cursor);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+async function ensureRealDirectoryChain(targetDir) {
+  const resolved = path.resolve(targetDir);
+  const missing = [];
+  let cursor = resolved;
+  while (true) {
+    const entry = await inspect(cursor);
+    if (entry) {
+      if (!entry.isDirectory()) throw fail('INVALID_PATH', 'Expected a real directory.');
+      break;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) throw fail('INVALID_PATH', 'Expected a real directory.');
+    missing.push(path.basename(cursor));
+    cursor = parent;
+  }
+  let current = await realpath(cursor);
+  for (const segment of missing.reverse()) {
+    current = path.join(current, segment);
+    await mkdir(current, { mode: 0o700 }).catch((error) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    if (!(await inspect(current))?.isDirectory()) throw fail('INVALID_PATH', 'Expected a real directory.');
+  }
+  return current;
+}
+
+async function ensureContainedDir(root, candidate, { createAnchor = false } = {}) {
+  const realRoot = createAnchor ? await ensureRealDirectoryChain(root) : await realpath(root);
+  const resolved = await canonicalizeTarget(candidate);
   const rel = path.relative(realRoot, resolved);
   if (rel && (rel.startsWith('..') || path.isAbsolute(rel))) {
-    throw fail('INVALID_PATH', 'Directory escapes workspace root.');
+    throw fail('INVALID_PATH', 'Directory escapes allowed root.');
   }
   const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
   let current = realRoot;
@@ -587,18 +631,31 @@ export async function scanWorkspace(root, extraUserRoot) {
 
 export async function createBoard(workspaceRoot, settings, redact, options = {}) {
   const root = await realpath(workspaceRoot);
-  const customStateDir = options.stateDir ? path.resolve(options.stateDir) : undefined;
+  const sessionAnchor = options.sessionDir ? await canonicalizeTarget(options.sessionDir) : undefined;
+  const stateAnchor = sessionAnchor ?? root;
+  const assetsAnchor = sessionAnchor ?? root;
+  const customStateDir = options.stateDir ? await canonicalizeTarget(options.stateDir) : undefined;
   if (customStateDir) {
-    const rel = path.relative(root, customStateDir);
+    const rel = path.relative(stateAnchor, customStateDir);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      throw fail('INVALID_PATH', 'Board stateDir must stay inside workspace root.');
+      throw fail(
+        'INVALID_PATH',
+        sessionAnchor
+          ? 'Board stateDir must stay inside session root.'
+          : 'Board stateDir must stay inside workspace root.',
+      );
     }
   }
-  const customAssetsRoot = options.assetsRoot ? path.resolve(options.assetsRoot) : undefined;
+  const customAssetsRoot = options.assetsRoot ? await canonicalizeTarget(options.assetsRoot) : undefined;
   if (customAssetsRoot) {
-    const rel = path.relative(root, customAssetsRoot);
+    const rel = path.relative(assetsAnchor, customAssetsRoot);
     if (rel && (rel.startsWith('..') || path.isAbsolute(rel))) {
-      throw fail('INVALID_PATH', 'Board assetsRoot must stay inside workspace root.');
+      throw fail(
+        'INVALID_PATH',
+        sessionAnchor
+          ? 'Board assetsRoot must stay inside session root.'
+          : 'Board assetsRoot must stay inside workspace root.',
+      );
     }
   }
   // Create state on first use so starting a Host does not write plugin files.
@@ -624,10 +681,17 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
       }
       return stateDirectoryPath;
     }
-    if (create) return ensureContainedDir(root, stateDirectoryPath);
-    const rel = path.relative(root, stateDirectoryPath);
+    if (create) {
+      return ensureContainedDir(stateAnchor, stateDirectoryPath, {
+        createAnchor: Boolean(sessionAnchor),
+      });
+    }
+    const anchorEntry = await inspect(stateAnchor);
+    if (!anchorEntry) return undefined;
+    if (!anchorEntry.isDirectory()) throw fail('INVALID_PATH', 'Expected a real board directory.');
+    const rel = path.relative(stateAnchor, stateDirectoryPath);
     const segments = rel.split(path.sep).filter(Boolean);
-    let current = root;
+    let current = stateAnchor;
     for (const seg of segments) {
       current = path.join(current, seg);
       const entry = await inspect(current);
@@ -745,8 +809,10 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
     change,
     merge,
     directory: () => ensureStateDir(true),
-    ensureAssetsRoot: () => ensureContainedDir(root, assetsRoot),
-    ledgerDirectory: () => ensureContainedDir(root, ledgersDirectoryPath),
+    ensureAssetsRoot: () =>
+      ensureContainedDir(assetsAnchor, assetsRoot, { createAnchor: Boolean(sessionAnchor) }),
+    ledgerDirectory: () =>
+      ensureContainedDir(stateAnchor, ledgersDirectoryPath, { createAnchor: Boolean(sessionAnchor) }),
     snapshot: async () => redact(await snapshot()),
     update(challengeId, patch) {
       return change((board) => {

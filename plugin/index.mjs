@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { access, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -617,6 +618,7 @@ export default {
       if (sessionId !== 'default' && api.resolveSessionPaths) {
         const paths = api.resolveSessionPaths(sessionId);
         return createBoard(api.workspaceRoot, boardSettings, redact, {
+          sessionDir: paths.sessionDir,
           stateDir: paths.pluginDataDir,
           assetsRoot: paths.assetsDir,
         });
@@ -729,23 +731,40 @@ export default {
       return redact({ facts: [...state.facts.values()], hypotheses: [...state.hypotheses.values()] });
     }
 
+    function resolveHostSessionDirs() {
+      const dirs = new Set();
+      if (api.resolveSessionPaths) {
+        try {
+          const probe = api.resolveSessionPaths('probe');
+          if (probe?.sessionDir) {
+            dirs.add(path.dirname(path.resolve(probe.sessionDir)));
+          }
+        } catch {
+          // Ignore if host rejects probe segment.
+        }
+      }
+      dirs.add(path.join(api.workspaceRoot, '.saturn', 'sessions'));
+      return [...dirs];
+    }
+
     async function discoverDiskSessionIds() {
       const found = new Set(sessions.keys());
-      const sessionsDir = path.join(api.workspaceRoot, '.saturn', 'sessions');
-      try {
-        for (const entry of await readdir(sessionsDir, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue;
-          const boardPath = path.join(sessionsDir, entry.name, 'plugins', 'ctf', 'board.json');
-          if (
-            await access(boardPath)
-              .then(() => true)
-              .catch(() => false)
-          ) {
-            found.add(entry.name);
+      for (const sessionsDir of resolveHostSessionDirs()) {
+        try {
+          for (const entry of await readdir(sessionsDir, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const boardPath = path.join(sessionsDir, entry.name, 'plugins', 'ctf', 'board.json');
+            if (
+              await access(boardPath)
+                .then(() => true)
+                .catch(() => false)
+            ) {
+              found.add(entry.name);
+            }
           }
+        } catch {
+          // No session directory yet.
         }
-      } catch {
-        // No session directory yet.
       }
       const legacyBoardPath = path.join(api.workspaceRoot, '.saturn', 'plugins', 'ctf', 'board.json');
       if (
@@ -811,7 +830,22 @@ export default {
         }
         return entry;
       },
-      watchRoot: async () => api.workspaceRoot,
+      watchRoot: async () => {
+        if (api.resolveSessionPaths) {
+          try {
+            const probe = api.resolveSessionPaths('probe');
+            if (probe?.sessionDir) {
+              const dataRoot = path.dirname(path.dirname(path.resolve(probe.sessionDir)));
+              if (existsSync(dataRoot)) {
+                return dataRoot;
+              }
+            }
+          } catch {
+            // Fall back to workspaceRoot when session data root does not exist yet.
+          }
+        }
+        return api.workspaceRoot;
+      },
     };
 
     const service = createBoardService(boardProvider, settings.boardPort, undefined, api.logger, {
