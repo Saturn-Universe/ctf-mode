@@ -51,7 +51,226 @@ const transitions = {
   blocked: ['queued', 'running', 'solved'],
   solved: ['queued'],
 };
-const descriptionNames = ['README.md', 'description.md', 'challenge.md', 'description.txt', 'README.txt'];
+const descriptionNames = [
+  'README.md',
+  'description.md',
+  'challenge.md',
+  'description.txt',
+  'README.txt',
+  'platform-description.md',
+];
+
+const KNOWN_CATEGORY_NAMES = new Set([
+  'web',
+  'pwn',
+  'crypto',
+  'cryptography',
+  'reverse',
+  'rev',
+  're',
+  'reversing',
+  'misc',
+  'miscellaneous',
+  'forensics',
+  'forensic',
+  'osint',
+  'hardware',
+  'hw',
+  'iot',
+  'blockchain',
+  'bc',
+  'mobile',
+  'android',
+  'ios',
+  'ai',
+  'ml',
+  'ai-ml',
+  'ppc',
+  'cloud',
+  'pentest',
+  'stego',
+  'steganography',
+  'network',
+  'net',
+  'awd',
+  'awdp',
+  'realworld',
+  'real-world',
+  'warmup',
+  'welcome',
+  'binary',
+  'exploit',
+  'exploitation',
+  'kernel',
+  'firmware',
+  'rf',
+  'sdr',
+  'radio',
+  'game',
+  'sandbox',
+  'jail',
+  'pyjail',
+  'escape',
+  'audit',
+  'code-audit',
+  'smart-contract',
+  'web3',
+  'defi',
+  'algorithm',
+  'math',
+  'ics',
+  'scada',
+  'automotive',
+  'coding',
+  'programming',
+  'scripting',
+  'data',
+  'datacon',
+  'secops',
+  'dfir',
+  'incident',
+  'threat',
+  'malware',
+  'crackme',
+  'check-in',
+  'checkin',
+  'signin',
+  'sign-in',
+  'challenges',
+  'chals',
+  'tasks',
+  'problems',
+  'questions',
+  '题目',
+  '附件',
+  '密码',
+  '逆向',
+  '杂项',
+  '取证',
+  '隐写',
+  '漏洞',
+  '渗透',
+  '移动',
+  '工控',
+  '区块链',
+  '人工智能',
+  '安全杂项',
+  '二进制',
+]);
+
+const INTERNAL_SUBDIR_NAMES = new Set([
+  'src',
+  'source',
+  'sources',
+  'dist',
+  'build',
+  'out',
+  'output',
+  'bin',
+  'lib',
+  'libs',
+  'include',
+  'inc',
+  'attachments',
+  'attachment',
+  'files',
+  'file',
+  'assets',
+  'static',
+  'public',
+  'templates',
+  'views',
+  'routes',
+  'app',
+  'server',
+  'client',
+  'backend',
+  'frontend',
+  'webroot',
+  'www',
+  'html',
+  'css',
+  'js',
+  'scripts',
+  'script',
+  'tools',
+  'utils',
+  'config',
+  'configs',
+  'conf',
+  'etc',
+  'data',
+  'db',
+  'database',
+  'logs',
+  'log',
+  'deploy',
+  'docker',
+  'env',
+  'challenge',
+  'chall',
+  'chal',
+  'service',
+  'services',
+  'bot',
+  'admin',
+  'api',
+  'cmd',
+  'pkg',
+  'internal',
+  'test',
+  'tests',
+  'spec',
+  'docs',
+  'doc',
+  'images',
+  'img',
+  'media',
+  'vendor',
+  'third_party',
+  'target',
+  'obj',
+  'release',
+  'debug',
+  'rootfs',
+  'fs',
+  'filesystem',
+  'squashfs-root',
+  'extracted',
+  'unpacked',
+  'patches',
+  'patch',
+  'exploit',
+  'exp',
+  'solve',
+  'solution',
+  'writeup',
+  'wp',
+]);
+
+const PROJECT_MARKER_FILES = new Set([
+  'dockerfile',
+  'docker-compose.yml',
+  'docker-compose.yaml',
+  'compose.yml',
+  'compose.yaml',
+  'makefile',
+  'cmakelists.txt',
+  'package.json',
+  'cargo.toml',
+  'go.mod',
+  'requirements.txt',
+  'pyproject.toml',
+  'setup.py',
+  'pom.xml',
+  'build.gradle',
+]);
+
+const IGNORED_DIR_NAMES = new Set(['node_modules', '__pycache__', '.git', '.saturn']);
+const MAX_CONTAINER_DEPTH = 3;
+const MAX_FILE_WALK_DEPTH = 8;
+const MAX_FILES_PER_CHALLENGE = 500;
+const MAX_HASHED_FILES_PER_CHALLENGE = 64;
 
 export function fail(code, message) {
   const error = Object.assign(new Error(message), { code });
@@ -142,60 +361,224 @@ async function ensureContainedDir(root, candidate) {
   return current;
 }
 
-export async function scanWorkspace(root, extraUserRoot) {
-  const directories = await readdir(root, { withFileTypes: true }).catch((error) => {
+function isKnownCategoryName(name) {
+  return typeof name === 'string' && KNOWN_CATEGORY_NAMES.has(name.trim().toLowerCase());
+}
+
+function isInternalSubdirName(name) {
+  return typeof name === 'string' && INTERNAL_SUBDIR_NAMES.has(name.trim().toLowerCase());
+}
+
+function isDescriptionFileName(name) {
+  return descriptionNames.includes(name);
+}
+
+function isProjectMarkerFileName(name) {
+  return typeof name === 'string' && PROJECT_MARKER_FILES.has(name.trim().toLowerCase());
+}
+
+function buildChallengeId(segments, seenIds) {
+  const subpath = segments.join('/');
+  const digest = createHash('sha256').update(subpath, 'utf8').digest('hex').slice(0, 8);
+  let candidate = segments.length === 1 ? segments[0] : segments.join('--');
+  if (candidate.length > 180) {
+    candidate = `${candidate.slice(0, 171).replace(/[ .]+$/u, '')}-${digest}`;
+  }
+  if (seenIds.has(candidate)) {
+    const base = candidate.length > 171 ? candidate.slice(0, 171).replace(/[ .]+$/u, '') : candidate;
+    candidate = `${base}-${digest}`;
+    let suffix = 2;
+    while (seenIds.has(candidate)) {
+      const tag = `-${digest}-${suffix}`;
+      const prefix = candidate.slice(0, Math.max(1, 180 - tag.length)).replace(/[ .]+$/u, '');
+      candidate = `${prefix}${tag}`;
+      suffix += 1;
+    }
+  }
+  return safeSegment(candidate);
+}
+
+function inferCategoryFromSegments(segments) {
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    if (isKnownCategoryName(segments[i])) return segments[i];
+  }
+  if (segments.length >= 2) return segments[segments.length - 2];
+  if (segments.length === 1 && isKnownCategoryName(segments[0])) return segments[0];
+  return undefined;
+}
+
+async function collectFilesRecursive(directory) {
+  const directFiles = [];
+  const allFiles = [];
+  let truncated = false;
+
+  const walk = async (currentDir, relPrefix, depth) => {
+    const entries = await readdir(currentDir, { withFileTypes: true }).catch((error) => {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    });
+    const sorted = entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of sorted) {
+      if (entry.name.startsWith('.') || IGNORED_DIR_NAMES.has(entry.name)) continue;
+      if (entry.isFile()) {
+        const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (depth === 0) directFiles.push(entry.name);
+        if (allFiles.length < MAX_FILES_PER_CHALLENGE) {
+          allFiles.push(relPath);
+        } else {
+          truncated = true;
+        }
+      } else if (entry.isDirectory()) {
+        if (depth + 1 > MAX_FILE_WALK_DEPTH) {
+          truncated = true;
+          continue;
+        }
+        const childDir = path.join(currentDir, entry.name);
+        const info = await inspect(childDir);
+        if (!info?.isDirectory()) continue;
+        await walk(childDir, relPrefix ? `${relPrefix}/${entry.name}` : entry.name, depth + 1);
+      }
+    }
+  };
+
+  await walk(directory, '', 0);
+  allFiles.sort((a, b) => a.localeCompare(b));
+  directFiles.sort((a, b) => a.localeCompare(b));
+  return { directFiles, allFiles, truncated };
+}
+
+function shouldDescendAsContainer(dirName, directFiles, subdirs, depth) {
+  if (depth >= MAX_CONTAINER_DEPTH || subdirs.length === 0) return false;
+  if (directFiles.some(isProjectMarkerFileName)) return false;
+  const hasNonInternalSubdir = subdirs.some((name) => !isInternalSubdirName(name));
+  if (!hasNonInternalSubdir) return false;
+  if (directFiles.length === 0) return true;
+  if (isKnownCategoryName(dirName) && directFiles.every(isDescriptionFileName)) return true;
+  return false;
+}
+
+export async function listTopLevelWorkspaceDirs(root, skipNames) {
+  const entries = await readdir(root, { withFileTypes: true }).catch((error) => {
     if (error?.code === 'ENOENT') return [];
     throw error;
   });
+  const dirs = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || IGNORED_DIR_NAMES.has(entry.name)) continue;
+    if (skipNames?.has(entry.name)) continue;
+    try {
+      safeSegment(entry.name);
+      await checkedDirectory(root, [entry.name]);
+    } catch {
+      continue;
+    }
+    dirs.push(entry.name);
+  }
+  return dirs;
+}
+
+export async function listWorkspaceRootFiles(root) {
+  const entries = await readdir(root, { withFileTypes: true }).catch((error) => {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  });
+  return entries
+    .filter((entry) => entry.isFile() && !entry.name.startsWith('.'))
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+export async function scanWorkspace(root, extraUserRoot) {
   const items = [];
   const seenIds = new Set();
+  const seenSubpaths = new Set();
+
+  const indexLeafChallenge = async (directory, segments) => {
+    const workSubpath = segments.join('/');
+    if (seenSubpaths.has(workSubpath)) return;
+    const { directFiles, allFiles } = await collectFilesRecursive(directory);
+    const descriptionFile = descriptionNames.find((name) => directFiles.includes(name));
+    const attachments = allFiles.filter((file) => file !== descriptionFile);
+    const attachmentHashes = {};
+    let hashedCount = 0;
+    for (const file of attachments) {
+      if (hashedCount >= MAX_HASHED_FILES_PER_CHALLENGE) break;
+      const full = path.join(directory, ...file.split('/'));
+      const stat = await inspect(full);
+      if (stat?.isFile() && stat.size >= MIN_SHARED_ATTACHMENT_BYTES && stat.size <= MAX_HASHED_ATTACHMENT_BYTES) {
+        const bytes = await readFile(full);
+        attachmentHashes[file] = createHash('sha256').update(bytes).digest('hex');
+        hashedCount += 1;
+      }
+    }
+    const id = buildChallengeId(segments, seenIds);
+    const category = inferCategoryFromSegments(segments);
+    seenIds.add(id);
+    seenSubpaths.add(workSubpath);
+    items.push({
+      id,
+      title: segments[segments.length - 1],
+      workSubpath,
+      ...(category ? { category } : {}),
+      ...(descriptionFile
+        ? {
+            descriptionFile,
+            description: await readDescription(path.join(directory, descriptionFile)),
+          }
+        : {}),
+      attachments,
+      ...(Object.keys(attachmentHashes).length > 0 ? { attachmentHashes } : {}),
+    });
+  };
+
+  const scanNode = async (baseDir, segments, depth) => {
+    const directory = await checkedDirectory(baseDir, segments);
+    const entries = await readdir(directory, { withFileTypes: true }).catch((error) => {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    });
+    const directFiles = [];
+    const subdirs = [];
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.') || IGNORED_DIR_NAMES.has(entry.name)) continue;
+      if (entry.isFile()) {
+        directFiles.push(entry.name);
+      } else if (entry.isDirectory()) {
+        try {
+          safeSegment(entry.name);
+        } catch {
+          continue;
+        }
+        subdirs.push(entry.name);
+      }
+    }
+    const dirName = segments[segments.length - 1];
+    if (shouldDescendAsContainer(dirName, directFiles, subdirs, depth)) {
+      for (const childName of subdirs) {
+        await scanNode(baseDir, [...segments, childName], depth + 1);
+      }
+      return;
+    }
+    await indexLeafChallenge(directory, segments);
+  };
+
   const scanDir = async (baseDir, skipNames) => {
     const entries = await readdir(baseDir, { withFileTypes: true }).catch((error) => {
       if (error?.code === 'ENOENT') return [];
       throw error;
     });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      if (!entry.isDirectory() || entry.name.startsWith('.') || IGNORED_DIR_NAMES.has(entry.name)) continue;
       if (skipNames?.has(entry.name)) continue;
-      if (seenIds.has(entry.name)) continue;
       try {
         safeSegment(entry.name);
       } catch {
         continue; // Skip directories that cannot be represented by a portable challenge ID.
       }
-      const directory = await checkedDirectory(baseDir, [entry.name]);
-      const files = (await readdir(directory, { withFileTypes: true }))
-        .filter((file) => file.isFile() && !file.name.startsWith('.'))
-        .map((file) => file.name)
-        .sort();
-      const descriptionFile = descriptionNames.find((name) => files.includes(name));
-      const attachments = files.filter((file) => file !== descriptionFile);
-      const attachmentHashes = {};
-      for (const file of attachments) {
-        const full = path.join(directory, file);
-        const stat = await inspect(full);
-        if (stat?.isFile() && stat.size >= MIN_SHARED_ATTACHMENT_BYTES && stat.size <= MAX_HASHED_ATTACHMENT_BYTES) {
-          const bytes = await readFile(full);
-          attachmentHashes[file] = createHash('sha256').update(bytes).digest('hex');
-        }
-      }
-      seenIds.add(entry.name);
-      items.push({
-        id: entry.name,
-        title: entry.name,
-        workSubpath: entry.name,
-        ...(descriptionFile
-          ? {
-              descriptionFile,
-              description: await readDescription(path.join(directory, descriptionFile)),
-            }
-          : {}),
-        attachments,
-        ...(Object.keys(attachmentHashes).length > 0 ? { attachmentHashes } : {}),
-      });
+      await scanNode(baseDir, [entry.name], 0);
     }
   };
-  await scanDir(root, directories.length ? undefined : undefined);
+  await scanDir(root, undefined);
   if (extraUserRoot && path.resolve(extraUserRoot) !== path.resolve(root)) {
     await scanDir(extraUserRoot, new Set(['sessions']));
   }
@@ -297,9 +680,30 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
     return pending;
   }
 
-  function merge(items) {
+  function merge(items, options = {}) {
     return change((board) => {
       const byId = new Map(board.challenges.map((item) => [item.id, item]));
+      if (options.pruneSupersededContainers && items.length > 0) {
+        const scannedSubpaths = items
+          .map((item) =>
+            typeof item?.workSubpath === 'string' ? item.workSubpath.trim().replaceAll('\\', '/').replace(/\/+$/, '') : '',
+          )
+          .filter(Boolean);
+        const incomingIds = new Set(items.map((item) => item.id));
+        for (const [id, existing] of [...byId.entries()]) {
+          if (incomingIds.has(id)) continue;
+          if (existing?.platform || existing?.status === 'running' || existing?.status === 'solved') continue;
+          if ((existing?.attachments?.length ?? 0) > 0 || existing?.description) continue;
+          const existingSubpath =
+            typeof existing?.workSubpath === 'string'
+              ? existing.workSubpath.trim().replaceAll('\\', '/').replace(/\/+$/, '')
+              : '';
+          if (!existingSubpath) continue;
+          if (scannedSubpaths.some((sub) => sub.startsWith(`${existingSubpath}/`))) {
+            byId.delete(id);
+          }
+        }
+      }
       for (const item of items) {
         const existing = byId.get(item.id);
         if (existing?.platform && !item.platform) {

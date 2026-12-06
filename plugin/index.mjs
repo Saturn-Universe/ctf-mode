@@ -9,6 +9,8 @@ import {
   checkFile,
   createBoard,
   fail,
+  listTopLevelWorkspaceDirs,
+  listWorkspaceRootFiles,
   safeSegment,
   scanWorkspace,
   STATUSES,
@@ -290,12 +292,169 @@ export default {
     const workerStartedAt = new Map();
     const agentMemberIds = new Map();
     const activeDepth1BySubpath = new Map();
+    const usedMemberIdsByRun = new Map();
     const ledgerTurnSnapshots = new Map();
+    const mainSyncedRuns = new Set();
+    const pendingMainSyncs = new Map();
     const MAX_LEDGER_TURN_SNAPSHOTS = 256;
+    const COMPACT_SUMMARY_MAX_BYTES = 160;
+    const MAIN_WORKSPACE_READ_TOOLS = new Set(['list_dir', 'glob', 'read_file', 'grep', 'view_image']);
     let lastActiveSessionId;
+
+    function recordUsedMemberId(runId, memberId) {
+      const normalizedId = typeof memberId === 'string' ? memberId.trim() : '';
+      if (!runId || !normalizedId || normalizedId === 'main') return;
+      let set = usedMemberIdsByRun.get(runId);
+      if (!set) {
+        if (usedMemberIdsByRun.size >= 256) {
+          const oldest = usedMemberIdsByRun.keys().next().value;
+          if (oldest !== undefined) usedMemberIdsByRun.delete(oldest);
+        }
+        set = new Set();
+        usedMemberIdsByRun.set(runId, set);
+      }
+      set.add(normalizedId);
+    }
+
+    function collectUsedMemberIds(runId, challenges) {
+      const used = new Set(runId ? usedMemberIdsByRun.get(runId) : undefined);
+      if (Array.isArray(challenges)) {
+        for (const item of challenges) {
+          if (typeof item?.worker === 'string' && item.worker.trim() && item.worker.trim() !== 'main') {
+            used.add(item.worker.trim());
+          }
+          if (Array.isArray(item?.workerHistory)) {
+            for (const id of item.workerHistory) {
+              if (typeof id === 'string' && id.trim() && id.trim() !== 'main') used.add(id.trim());
+            }
+          }
+          if (Array.isArray(item?.helpers)) {
+            for (const id of item.helpers) {
+              if (typeof id === 'string' && id.trim() && id.trim() !== 'main') used.add(id.trim());
+            }
+          }
+        }
+      }
+      return used;
+    }
+
+    function suggestFreshMemberId(id, usedSet) {
+      const match = /^(.*?)(?:-(\d+))?$/u.exec(id);
+      const base = (match?.[1] || id).slice(0, 56);
+      let n = match?.[2] ? Number.parseInt(match[2], 10) + 1 : 2;
+      while (usedSet.has(`${base}-${n}`) && n < 10_000) n += 1;
+      return `${base}-${n}`;
+    }
+
+    function formatRegisteredSubpaths(subpaths, limit = 12) {
+      const shown = subpaths.slice(0, limit).join(', ');
+      const remaining = subpaths.length - limit;
+      return remaining > 0
+        ? `${shown}, ... (+${remaining} more; call ctf_board_status({ compact: true }) for the full list)`
+        : shown;
+    }
 
     function normalizeSubpath(value) {
       return typeof value === 'string' ? value.trim().replaceAll('\\', '/').replace(/\/+$/, '') : '';
+    }
+
+    function findChallengeByWorkSubpath(challenges, rawSubpath) {
+      const subpath = normalizeSubpath(rawSubpath);
+      if (!subpath || !Array.isArray(challenges)) return undefined;
+      let bestPrefix;
+      let bestPrefixLen = -1;
+      for (const item of challenges) {
+        const candidate = normalizeSubpath(item?.workSubpath);
+        if (!candidate) continue;
+        if (candidate === subpath) return item;
+        if (subpath.startsWith(`${candidate}/`) && candidate.length > bestPrefixLen) {
+          bestPrefix = item;
+          bestPrefixLen = candidate.length;
+        }
+      }
+      return bestPrefix;
+    }
+
+    function deduplicateNestedSubpaths(subpaths) {
+      const normalized = [...new Set(subpaths.map(normalizeSubpath).filter(Boolean))].sort(
+        (a, b) => a.length - b.length || a.localeCompare(b),
+      );
+      const result = [];
+      for (const candidate of normalized) {
+        if (result.some((parent) => candidate === parent || candidate.startsWith(`${parent}/`))) continue;
+        result.push(candidate);
+      }
+      return result.sort((a, b) => a.localeCompare(b));
+    }
+
+    async function syncSubpathsToMainSandbox(context, sessionId, subpaths, { markRunSynced = false } = {}) {
+      if (!api.syncWorkspaceSubpaths) return undefined;
+      const unique = [...new Set(subpaths.map(normalizeSubpath).filter(Boolean))];
+      if (unique.length === 0) return undefined;
+      try {
+        const result = await api.syncWorkspaceSubpaths(
+          {
+            runId: context?.runId,
+            agentSessionId: context?.agentSessionId,
+            sessionId,
+          },
+          unique,
+        );
+        if (markRunSynced && context?.runId) {
+          if (mainSyncedRuns.size >= 256) {
+            const oldest = mainSyncedRuns.values().next().value;
+            if (oldest !== undefined) mainSyncedRuns.delete(oldest);
+          }
+          mainSyncedRuns.add(context.runId);
+        }
+        return result;
+      } catch (error) {
+        api.logger?.error?.(
+          {
+            code: 'CTF_MAIN_SANDBOX_SYNC_FAILED',
+            message: redact(error instanceof Error && error.message ? error.message : 'Main sandbox sync failed.'),
+          },
+          'Failed to mirror local workspace subpaths into the main sandbox',
+        );
+        return undefined;
+      }
+    }
+
+    async function ensureMainLocalWorkspaceSynced(request) {
+      const runId = request?.runId;
+      if (!api.syncWorkspaceSubpaths || !runId || mainSyncedRuns.has(runId)) return;
+      const inflight = pendingMainSyncs.get(runId);
+      if (inflight) {
+        await inflight;
+        return;
+      }
+      const task = (async () => {
+        const sessionId = normalizeSessionId(request?.sessionId ?? runSessions.get(runId) ?? lastActiveSessionId);
+        const scope = sessions.get(sessionId);
+        const assetsRoot =
+          scope?.board?.assetsRoot ??
+          (sessionId !== 'default' && api.resolveSessionPaths ? api.resolveSessionPaths(sessionId)?.assetsDir : undefined);
+        const candidates = [];
+        if (assetsRoot && path.resolve(assetsRoot) !== path.resolve(api.workspaceRoot)) {
+          candidates.push(...(await listTopLevelWorkspaceDirs(assetsRoot)));
+        }
+        candidates.push(...(await listTopLevelWorkspaceDirs(api.workspaceRoot, new Set(['sessions']))));
+        const deduped = deduplicateNestedSubpaths(candidates);
+        if (deduped.length === 0) {
+          mainSyncedRuns.add(runId);
+          return;
+        }
+        await syncSubpathsToMainSandbox(
+          { runId, agentSessionId: request?.agentSessionId },
+          sessionId,
+          deduped,
+          { markRunSynced: true },
+        );
+      })().finally(() => {
+        pendingMainSyncs.delete(runId);
+      });
+      pendingMainSyncs.set(runId, task);
+      await task;
     }
 
     function rememberLedgerTurnSnapshot(turnKey, text) {
@@ -698,9 +857,7 @@ export default {
           'Missing challenge scope: this worker has no bound workSubpath. Do not retry ledger or board calls; report findings directly or notify main to register the challenge (ctf_scan_workspace, ctf_platform_sync, or ctf_board_register) and spawn the worker with a matching workSubpath.',
         );
       }
-      const assigned = snapshot.challenges.find(
-        (item) => workSubpath === item.workSubpath || workSubpath.startsWith(item.workSubpath + '/'),
-      );
+      const assigned = findChallengeByWorkSubpath(snapshot.challenges, workSubpath);
       if (!assigned) {
         if (snapshot.challenges.length === 0) {
           throw fail(
@@ -930,11 +1087,7 @@ export default {
               const snapshot = await session.board.snapshot();
               if (assignment?.role === 'worker') {
                 const workSubpath = normalizeSubpath(assignment.workSubpath);
-                const bound = workSubpath
-                  ? snapshot.challenges.find(
-                      (item) => workSubpath === item.workSubpath || workSubpath.startsWith(`${item.workSubpath}/`),
-                    )
-                  : undefined;
+                const bound = workSubpath ? findChallengeByWorkSubpath(snapshot.challenges, workSubpath) : undefined;
                 if (bound) {
                   const state = await session.ledger.loadState(bound.id);
                   rendered = redact(
@@ -988,19 +1141,35 @@ export default {
 
     register(
       'ctf_scan_workspace',
-      'Index challenge directories, descriptions, and attached files.',
+      'Index local and session challenge directories (including category-nested folders and nested attachments) and mirror them into the coordinator workspace.',
       schema({}),
       'write',
-      async (_input, _context, session) => {
+      async (_input, context, session) => {
         const url = await ensureBoardStarted();
         const scanRoot = session.board.assetsRoot ?? session.board.root;
-        const snapshot = await session.board.merge(await scanWorkspace(scanRoot, api.workspaceRoot));
+        const scanned = await scanWorkspace(scanRoot, api.workspaceRoot);
+        const snapshot = await session.board.merge(scanned, { pruneSupersededContainers: true });
+        const scannedSubpaths = deduplicateNestedSubpaths(scanned.map((item) => item.workSubpath));
+        const sandboxSync =
+          scannedSubpaths.length > 0
+            ? await syncSubpathsToMainSandbox(context, session.sessionId, scannedSubpaths, { markRunSynced: true })
+            : undefined;
+        const rootFiles = await listWorkspaceRootFiles(api.workspaceRoot);
         void service.publish(session.sessionId);
         return {
           ...snapshot,
           ...(url ? { url } : {}),
+          ...(rootFiles.length > 0 ? { rootFiles } : {}),
+          ...(sandboxSync
+            ? {
+                mainWorkspaceSynced: !sandboxSync.partial,
+                ...(sandboxSync.partial
+                  ? { mainWorkspacePartial: true, mainWorkspaceSkipped: sandboxSync.skipped }
+                  : {}),
+              }
+            : {}),
           workerPathHint:
-            'Each worker sandbox mounts its assigned workSubpath directly at /workspace. Refer to files relative to /workspace (do not prepend workSubpath) and avoid listing/reading challenge directories from main.',
+            'Each worker sandbox mounts its assigned workSubpath directly at /workspace (refer to files relative to /workspace and do not prepend workSubpath in worker task prompts). In main, mirrored challenge folders live under /workspace/<workSubpath>.',
         };
       },
       mainScope,
@@ -1118,12 +1287,25 @@ export default {
         }
         const url = await ensureBoardStarted();
         const snapshot = await session.board.merge(items);
+        const registeredSubpaths = deduplicateNestedSubpaths(items.map((item) => item.workSubpath));
+        const sandboxSync =
+          registeredSubpaths.length > 0
+            ? await syncSubpathsToMainSandbox(_context, session.sessionId, registeredSubpaths)
+            : undefined;
         void service.publish(session.sessionId);
         return {
           ...(url ? { url } : {}),
           revision: snapshot.revision,
           registered: items.length,
           total: snapshot.challenges.length,
+          ...(sandboxSync
+            ? {
+                mainWorkspaceSynced: !sandboxSync.partial,
+                ...(sandboxSync.partial
+                  ? { mainWorkspacePartial: true, mainWorkspaceSkipped: sandboxSync.skipped }
+                  : {}),
+              }
+            : {}),
         };
       },
       mainScope,
@@ -1163,10 +1345,36 @@ export default {
           filtered = filtered.filter((item) => item.status === input.status);
         }
         const nowStatusMs = Date.now();
+        const isCompactList = input.compact === true && !input.challengeId;
         const challenges = (
-          input.compact === true && !input.challengeId
-            ? filtered.map(({ description: _description, attachmentHashes: _hashes, ...rest }) => rest)
-            : filtered.map(({ attachmentHashes: _hashes, ...rest }) => rest)
+          isCompactList
+            ? filtered.map(
+                ({
+                  description: _description,
+                  attachmentHashes: _hashes,
+                  rejectedHashes: _rejectedHashes,
+                  attachments,
+                  artifacts,
+                  summary,
+                  ...rest
+                }) => {
+                  const compactSummary =
+                    typeof summary === 'string' && summary.trim()
+                      ? clipTextUtf8(summary.replace(/\s+/g, ' ').trim(), COMPACT_SUMMARY_MAX_BYTES)
+                      : undefined;
+                  return {
+                    ...rest,
+                    ...(Array.isArray(attachments) && attachments.length > 0
+                      ? { attachmentCount: attachments.length }
+                      : {}),
+                    ...(Array.isArray(artifacts) && artifacts.length > 0
+                      ? { artifactCount: artifacts.length }
+                      : {}),
+                    ...(compactSummary ? { summary: compactSummary } : {}),
+                  };
+                },
+              )
+            : filtered.map(({ attachmentHashes: _hashes, rejectedHashes: _rejectedHashes, ...rest }) => rest)
         ).map((rawItem) => {
           const item =
             rawItem.status === 'running' && rawItem.startedAt
@@ -1188,8 +1396,12 @@ export default {
                   ...(Array.isArray(item.relatedChallenges) && item.relatedChallenges.length > 0
                     ? { relatedChallengeIds: item.relatedChallenges.map((rel) => rel.id) }
                     : {}),
-                  guidance:
-                    'Multiple dispatches without solve: before repeating prior tactics, verify foundational assumptions (parser/wire format against binary, full coverage of all response IDs/fields, locked platform hints, or verified facts from related challenges).',
+                  ...(!isCompactList
+                    ? {
+                        guidance:
+                          'Multiple dispatches without solve: before repeating prior tactics, verify foundational assumptions (parser/wire format against binary, full coverage of all response IDs/fields, locked platform hints, or verified facts from related challenges).',
+                      }
+                    : {}),
                 },
               }
             : item;
@@ -1546,6 +1758,7 @@ export default {
                     syncedSubpaths,
                   )
                 : undefined;
+            if (sandboxSync && context?.runId) mainSyncedRuns.add(context.runId);
             void service.publish(session.sessionId);
             return {
               ...(url ? { url } : {}),
@@ -2065,6 +2278,7 @@ export default {
 
     api.onWorkerLifecycle?.(async (event) => {
       await trackRunActivity(event.runId, event.sessionId);
+      recordUsedMemberId(event.runId, event.memberId);
       if (event.phase === 'started') {
         workerStartedAt.set(event.memberId, Date.now());
       } else if (event.phase === 'completed') {
@@ -2074,10 +2288,7 @@ export default {
       if (!subpath) return;
       const session = await getSession(event.sessionId);
       const snapshot = await session.board.snapshot();
-      const challenge = snapshot.challenges.find(
-        (item) =>
-          subpath === item.workSubpath || (item.workSubpath && subpath.startsWith(item.workSubpath + '/')),
-      );
+      const challenge = findChallengeByWorkSubpath(snapshot.challenges, subpath);
       if (!challenge) return;
       const isDepth1 = !event.parentMemberId || event.parentMemberId === 'main';
 
@@ -2165,80 +2376,105 @@ export default {
         if (request?.agentSessionId && typeof request?.memberId === 'string' && request.memberId.trim()) {
           agentMemberIds.set(request.agentSessionId, request.memberId.trim());
         }
+        if (request?.role === 'worker' && request?.runId && typeof request?.memberId === 'string') {
+          recordUsedMemberId(request.runId, request.memberId);
+        }
         if (permission.decision === 'deny') return permission;
         const toolName = request?.definition?.name;
         const args = request?.arguments;
-        if (toolName === 'spawn_team' && request?.role === 'main' && args && typeof args === 'object') {
+        if (request?.role === 'main' && MAIN_WORKSPACE_READ_TOOLS.has(toolName)) {
+          await ensureMainLocalWorkspaceSynced(request);
+        }
+        if (toolName === 'spawn_team' && args && typeof args === 'object') {
           const members = Array.isArray(args.members) ? args.members : [];
-          const ctfMembers = members.filter((member) => {
-            const modeRef = typeof member?.modeRef === 'string' ? member.modeRef.trim() : '';
-            return !modeRef || modeRef === 'ctf@1';
-          });
-          if (ctfMembers.length > 0) {
-            const sessionId =
-              (request?.runId ? runSessions.get(request.runId) : undefined) ?? lastActiveSessionId;
-            const scope = sessionId ? sessions.get(sessionId) : [...sessions.values()][0];
-            const snap = scope ? await scope.board.snapshot().catch(() => undefined) : undefined;
-            const registeredChallenges = snap?.challenges ?? [];
-            const registeredSubpaths = registeredChallenges
-              .map((item) => item.workSubpath)
-              .filter((value) => typeof value === 'string' && value.length > 0);
-            const batchSubpaths = new Map();
-            for (const member of ctfMembers) {
-              const memberLabel = typeof member?.id === 'string' && member.id.trim() ? member.id.trim() : 'worker';
-              const subpath = normalizeSubpath(member?.workSubpath);
-              if (!subpath) {
-                const hint =
-                  registeredSubpaths.length > 0
-                    ? ` Registered workSubpaths: ${registeredSubpaths.slice(0, 12).join(', ')}.`
-                    : ' Call ctf_scan_workspace, ctf_platform_sync, or ctf_board_register first.';
-                return {
-                  decision: 'deny',
-                  reason: `Worker "${memberLabel}" requires a non-empty workSubpath matching a registered challenge (SANDBOX_CONFIG_INVALID).${hint}`,
-                };
-              }
-              let canonicalSubpath = subpath;
-              if (scope) {
-                if (registeredChallenges.length === 0) {
+          const sessionId =
+            (request?.sessionId ? normalizeSessionId(request.sessionId) : undefined) ??
+            (request?.runId ? runSessions.get(request.runId) : undefined) ??
+            lastActiveSessionId;
+          const scope = sessionId ? sessions.get(sessionId) : [...sessions.values()][0];
+          const snap = scope ? await scope.board.snapshot().catch(() => undefined) : undefined;
+          const registeredChallenges = snap?.challenges ?? [];
+          const usedMemberIds = collectUsedMemberIds(request?.runId, registeredChallenges);
+          const seenBatchIds = new Set();
+          for (const member of members) {
+            const memberId = typeof member?.id === 'string' ? member.id.trim() : '';
+            if (!memberId) continue;
+            if (seenBatchIds.has(memberId)) {
+              return {
+                decision: 'deny',
+                reason: `Duplicate worker ID "${memberId}" within the same spawn_team call. Every member ID must be unique.`,
+              };
+            }
+            seenBatchIds.add(memberId);
+            if (usedMemberIds.has(memberId)) {
+              const suggestion = suggestFreshMemberId(memberId, usedMemberIds);
+              return {
+                decision: 'deny',
+                reason: `Worker ID "${memberId}" was already used earlier in this run/session (reusing a member ID causes INVALID_TEAM_CONFIG and aborts the run). Retry spawn_team with a fresh unique ID such as "${suggestion}".`,
+              };
+            }
+          }
+          if (request?.role === 'main') {
+            const ctfMembers = members.filter((member) => {
+              const modeRef = typeof member?.modeRef === 'string' ? member.modeRef.trim() : '';
+              return !modeRef || modeRef === 'ctf@1';
+            });
+            if (ctfMembers.length > 0) {
+              const registeredSubpaths = registeredChallenges
+                .map((item) => item.workSubpath)
+                .filter((value) => typeof value === 'string' && value.length > 0);
+              const batchSubpaths = new Map();
+              for (const member of ctfMembers) {
+                const memberLabel = typeof member?.id === 'string' && member.id.trim() ? member.id.trim() : 'worker';
+                const subpath = normalizeSubpath(member?.workSubpath);
+                if (!subpath) {
+                  const hint =
+                    registeredSubpaths.length > 0
+                      ? ` Registered workSubpaths (${registeredSubpaths.length}): ${formatRegisteredSubpaths(registeredSubpaths)}.`
+                      : ' Call ctf_scan_workspace, ctf_platform_sync, or ctf_board_register first.';
                   return {
                     decision: 'deny',
-                    reason: `No challenges are registered on the board yet for workSubpath="${subpath}". Call ctf_scan_workspace, ctf_platform_sync, or ctf_board_register BEFORE calling spawn_team.`,
+                    reason: `Worker "${memberLabel}" requires a non-empty workSubpath matching a registered challenge (SANDBOX_CONFIG_INVALID).${hint}`,
                   };
                 }
-                const matched = registeredChallenges.find(
-                  (item) => subpath === item.workSubpath || subpath.startsWith(`${item.workSubpath}/`),
-                );
-                if (!matched) {
+                let canonicalSubpath = subpath;
+                if (scope) {
+                  if (registeredChallenges.length === 0) {
+                    return {
+                      decision: 'deny',
+                      reason: `No challenges are registered on the board yet for workSubpath="${subpath}". Call ctf_scan_workspace, ctf_platform_sync, or ctf_board_register BEFORE calling spawn_team.`,
+                    };
+                  }
+                  const matched = findChallengeByWorkSubpath(registeredChallenges, subpath);
+                  if (!matched) {
+                    return {
+                      decision: 'deny',
+                      reason: `Worker "${memberLabel}" workSubpath="${subpath}" does not match any registered challenge (available (${registeredSubpaths.length}): ${formatRegisteredSubpaths(registeredSubpaths)}). Register it first or pass a registered workSubpath.`,
+                    };
+                  }
+                  canonicalSubpath = normalizeSubpath(matched.workSubpath) || subpath;
+                }
+                const firstInBatch = batchSubpaths.get(canonicalSubpath);
+                if (firstInBatch) {
                   return {
                     decision: 'deny',
-                    reason: `Worker "${memberLabel}" workSubpath="${subpath}" does not match any registered challenge (available: ${registeredSubpaths.slice(0, 12).join(', ')}). Register it first or pass a registered workSubpath.`,
+                    reason: `Do not spawn multiple concurrent Depth-1 workers ("${firstInBatch}" and "${memberLabel}") for the same challenge workSubpath="${canonicalSubpath}". Each worker gets an isolated sandbox copy (files are not shared) and duplicate Depth-1 workers waste tokens and split findings. Spawn 1 Depth-1 worker per challenge; that worker may spawn Depth-2 helpers if needed.`,
                   };
                 }
-                canonicalSubpath = normalizeSubpath(matched.workSubpath) || subpath;
-              }
-              const firstInBatch = batchSubpaths.get(canonicalSubpath);
-              if (firstInBatch) {
-                return {
-                  decision: 'deny',
-                  reason: `Do not spawn multiple concurrent Depth-1 workers ("${firstInBatch}" and "${memberLabel}") for the same challenge workSubpath="${canonicalSubpath}". Each worker gets an isolated sandbox copy (files are not shared) and duplicate Depth-1 workers waste tokens and split findings. Spawn 1 Depth-1 worker per challenge; that worker may spawn Depth-2 helpers if needed.`,
-                };
-              }
-              batchSubpaths.set(canonicalSubpath, memberLabel);
-              const activeForSubpath = scope
-                ? getActiveDepth1Set(scope.sessionId, canonicalSubpath, false)
-                : undefined;
-              if (activeForSubpath && activeForSubpath.size > 0) {
-                return {
-                  decision: 'deny',
-                  reason: `Challenge workSubpath="${canonicalSubpath}" already has an active Depth-1 worker (${[...activeForSubpath].join(', ')}). Do not spawn a second concurrent Depth-1 worker on the same challenge—use team_steer_member to guide it, wait for its report, or call team_stop_member before re-dispatching.`,
-                };
+                batchSubpaths.set(canonicalSubpath, memberLabel);
+                const activeForSubpath = scope
+                  ? getActiveDepth1Set(scope.sessionId, canonicalSubpath, false)
+                  : undefined;
+                if (activeForSubpath && activeForSubpath.size > 0) {
+                  return {
+                    decision: 'deny',
+                    reason: `Challenge workSubpath="${canonicalSubpath}" already has an active Depth-1 worker (${[...activeForSubpath].join(', ')}). Do not spawn a second concurrent Depth-1 worker on the same challenge—use team_steer_member to guide it, wait for its report, or call team_stop_member before re-dispatching.`,
+                  };
+                }
               }
             }
           }
-        }
-        if (toolName === 'spawn_team' && request?.role === 'worker' && args && typeof args === 'object') {
-          const members = args.members;
-          if (Array.isArray(members) && members.length > settings.maxHelpersPerChallenge) {
+          if (request?.role === 'worker' && members.length > settings.maxHelpersPerChallenge) {
             return {
               decision: 'deny',
               reason: `Depth-2 helper dispatch (${members.length}) exceeds max_helpers_per_challenge (${settings.maxHelpersPerChallenge}).`,
@@ -2330,7 +2566,10 @@ export default {
       workerStartedAt.clear();
       agentMemberIds.clear();
       activeDepth1BySubpath.clear();
+      usedMemberIdsByRun.clear();
       ledgerTurnSnapshots.clear();
+      mainSyncedRuns.clear();
+      pendingMainSyncs.clear();
       sessions.clear();
       pendingSessions.clear();
     });

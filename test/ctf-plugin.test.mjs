@@ -3185,3 +3185,359 @@ it('guards main spawn_team against missing/unregistered/duplicate workSubpath an
   assert.equal(afterSecondStart.dispatchCount, 2);
   assert.equal(afterSecondStart.retryBudgetWarning, true);
 });
+
+it('discovers category-nested challenges, recursive attachments, preserves internal subdirs, and prunes stale containers', async () => {
+  const root = await workspace();
+  // Category-nested challenges (Crypto / PWN / Reverse / empty Misc)
+  await mkdir(path.join(root, 'Crypto', 'ezrsa'), { recursive: true });
+  await writeFile(path.join(root, 'Crypto', 'ezrsa', 'task.py'), 'print("rsa")\n'.repeat(10), 'utf8');
+  await writeFile(path.join(root, 'Crypto', 'ezrsa', 'output.txt'), 'c = 12345\n', 'utf8');
+  await mkdir(path.join(root, 'PWN', 'heap_note', 'attachments'), { recursive: true });
+  await writeFile(path.join(root, 'PWN', 'heap_note', 'README.md'), 'Heap challenge', 'utf8');
+  await writeFile(path.join(root, 'PWN', 'heap_note', 'attachments', 'libc.so.6'), 'ELF-libc-shared-binary'.repeat(10), 'utf8');
+  await mkdir(path.join(root, 'Reverse', 'crackme', 'dist'), { recursive: true });
+  await writeFile(path.join(root, 'Reverse', 'crackme', 'dist', 'crackme.bin'), 'ELF-crackme-bin'.repeat(10), 'utf8');
+  await mkdir(path.join(root, 'Misc'), { recursive: true });
+  // Single flat challenge with only internal subdirs (src + dist) must NOT be split into separate challenges
+  await mkdir(path.join(root, 'web_app', 'src'), { recursive: true });
+  await mkdir(path.join(root, 'web_app', 'dist'), { recursive: true });
+  await writeFile(path.join(root, 'web_app', 'src', 'server.py'), 'app = True\n', 'utf8');
+  await writeFile(path.join(root, 'web_app', 'dist', 'bundle.js'), 'console.log(1)\n', 'utf8');
+  // Loose root file should be reported via rootFiles
+  await writeFile(path.join(root, 'CONTEST_NOTES.txt'), 'Flag format: qwb{...}\n', 'utf8');
+
+  const a = await host(
+    root,
+    { max_active_challenges: 4 },
+    {
+      resolveWorkspaceAssignment: async ({ agentSessionId }) => {
+        if (String(agentSessionId) === 'main') return { role: 'main' };
+        if (String(agentSessionId) === 'w-crypto') return { role: 'worker', workSubpath: 'Crypto/ezrsa' };
+        if (String(agentSessionId) === 'w-pwn') return { role: 'worker', workSubpath: 'PWN/heap_note/attachments' };
+        return { role: 'worker', workSubpath: 'web_app' };
+      },
+    },
+  );
+
+  // Seed a stale v0.4.0 empty parent container entry in board.json for Crypto to verify automatic pruning
+  payload(
+    await a.call('board_register', {
+      challenges: [{ id: 'Crypto', title: 'Crypto', workSubpath: 'Crypto' }],
+    }, 'main', 'qwb'),
+  );
+  assert.deepEqual(a.syncWorkspaceSubpathsCalls.at(-1), ['Crypto']);
+
+  const scanned = payload(await a.call('scan_workspace', {}, 'main', 'qwb'));
+  assert.equal(scanned.mainWorkspaceSynced, true);
+  assert.deepEqual(scanned.rootFiles, ['CONTEST_NOTES.txt']);
+  assert.deepEqual(a.syncWorkspaceSubpathsCalls.at(-1), [
+    'Crypto/ezrsa',
+    'Misc',
+    'PWN/heap_note',
+    'Reverse/crackme',
+    'web_app',
+  ]);
+
+  const byId = new Map(scanned.challenges.map((c) => [c.id, c]));
+  assert.equal(byId.has('Crypto'), false, 'Stale empty parent container "Crypto" should be pruned');
+  matchSubset(byId.get('Crypto--ezrsa'), {
+    id: 'Crypto--ezrsa',
+    title: 'ezrsa',
+    category: 'Crypto',
+    workSubpath: 'Crypto/ezrsa',
+    attachments: ['output.txt', 'task.py'],
+  });
+  matchSubset(byId.get('PWN--heap_note'), {
+    id: 'PWN--heap_note',
+    title: 'heap_note',
+    category: 'PWN',
+    workSubpath: 'PWN/heap_note',
+    descriptionFile: 'README.md',
+    description: 'Heap challenge',
+    attachments: ['attachments/libc.so.6'],
+  });
+  matchSubset(byId.get('Reverse--crackme'), {
+    id: 'Reverse--crackme',
+    title: 'crackme',
+    category: 'Reverse',
+    workSubpath: 'Reverse/crackme',
+    attachments: ['dist/crackme.bin'],
+  });
+  matchSubset(byId.get('Misc'), {
+    id: 'Misc',
+    title: 'Misc',
+    category: 'Misc',
+    workSubpath: 'Misc',
+    attachments: [],
+  });
+  matchSubset(byId.get('web_app'), {
+    id: 'web_app',
+    title: 'web_app',
+    workSubpath: 'web_app',
+    attachments: ['dist/bundle.js', 'src/server.py'],
+  });
+
+  // Workers bound to nested workSubpaths resolve their challenge scope cleanly without passing challengeId
+  matchSubset(
+    payload(
+      await a.call(
+        'record_fact',
+        { category: 'target', confidence: 'verified', summary: 'RSA e=3', evidence: 'task.py' },
+        'w-crypto',
+        'qwb',
+      ),
+    ),
+    { id: 'F1', type: 'fact' },
+  );
+  matchSubset(
+    payload(
+      await a.call(
+        'record_fact',
+        { category: 'asset', confidence: 'verified', summary: 'glibc 2.35', evidence: 'libc.so.6' },
+        'w-pwn',
+        'qwb',
+      ),
+    ),
+    { id: 'F1', type: 'fact' },
+  );
+  const cryptoLedger = payload(await a.call('query_ledger', { challengeId: 'Crypto--ezrsa' }, 'main', 'qwb'));
+  assert.equal(cryptoLedger.facts.length, 1);
+  assert.equal(cryptoLedger.facts[0].summary, 'RSA e=3');
+});
+
+it('lazily mirrors top-level local folders into main sandbox before first main read tool call', async () => {
+  const root = await workspace();
+  await mkdir(path.join(root, 'Crypto', 'chal1'), { recursive: true });
+  await mkdir(path.join(root, 'PWN', 'chal2'), { recursive: true });
+  await writeFile(path.join(root, 'Crypto', 'chal1', 'task.py'), 'x = 1\n', 'utf8');
+  await writeFile(path.join(root, 'PWN', 'chal2', 'pwn'), 'ELF', 'utf8');
+
+  const a = await host(root);
+  const policyHook = a.hooks.find((h) => h.id === 'ctf-policy-guard');
+  assert.ok(policyHook);
+
+  // Main calls list_dir before ever calling ctf_scan_workspace
+  const perm1 = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'list_dir' },
+      role: 'main',
+      runId: 'run-lazy-1',
+      sessionId: 'qwb',
+      agentSessionId: 'main',
+      arguments: { path: '.' },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(perm1.decision, 'allow');
+  assert.deepEqual(a.syncWorkspaceSubpathsCalls, [['Crypto', 'PWN']]);
+
+  // Subsequent read tool calls in the same run do not re-trigger redundant lazy sync
+  const perm2 = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'glob' },
+      role: 'main',
+      runId: 'run-lazy-1',
+      sessionId: 'qwb',
+      agentSessionId: 'main',
+      arguments: { pattern: '**/*' },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(perm2.decision, 'allow');
+  assert.equal(a.syncWorkspaceSubpathsCalls.length, 1);
+
+  // Worker read tool calls never trigger main sandbox sync
+  await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'list_dir' },
+      role: 'worker',
+      runId: 'run-lazy-2',
+      sessionId: 'qwb',
+      agentSessionId: 'worker',
+      arguments: { path: '.' },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(a.syncWorkspaceSubpathsCalls.length, 1);
+
+  // Main view_image on a fresh run also triggers lazy sync before reading image attachments
+  const perm3 = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'view_image' },
+      role: 'main',
+      runId: 'run-lazy-3',
+      sessionId: 'qwb',
+      agentSessionId: 'main',
+      arguments: { path: 'Crypto/chal1/diagram.png' },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(perm3.decision, 'allow');
+  assert.equal(a.syncWorkspaceSubpathsCalls.length, 2);
+});
+
+it('keeps compact ctf_board_status bounded for large boards and guards against reused spawn_team member IDs', async () => {
+  const root = await workspace();
+  // Create 15 challenges (>12) to verify subpath hint overflow messaging and compact status sizing
+  for (let i = 1; i <= 15; i += 1) {
+    const dir = path.join(root, `chal-${String(i).padStart(2, '0')}`);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'README.md'), `Challenge ${i} description`.repeat(20), 'utf8');
+    await writeFile(path.join(dir, 'a.bin'), 'AAA', 'utf8');
+    await writeFile(path.join(dir, 'b.bin'), 'BBB', 'utf8');
+  }
+
+  const a = await host(root, { max_active_challenges: 4 });
+  const policyHook = a.hooks.find((h) => h.id === 'ctf-policy-guard');
+  assert.ok(policyHook);
+
+  payload(await a.call('scan_workspace'));
+
+  // Populate a 3500-byte summary, artifacts, and 2 historical workers on chal-15
+  await a.emitWorkerLifecycle({
+    runId: 'run-1',
+    phase: 'started',
+    memberId: 'fw-vm8',
+    parentMemberId: 'main',
+    workSubpath: 'chal-15',
+  });
+  await a.emitWorkerLifecycle({
+    runId: 'run-1',
+    phase: 'completed',
+    memberId: 'fw-vm8',
+    parentMemberId: 'main',
+    workSubpath: 'chal-15',
+  });
+  await a.emitWorkerLifecycle({
+    runId: 'run-1',
+    phase: 'started',
+    memberId: 'fw-vm8-2',
+    parentMemberId: 'main',
+    workSubpath: 'chal-15',
+  });
+  await a.emitWorkerLifecycle({
+    runId: 'run-1',
+    phase: 'completed',
+    memberId: 'fw-vm8-2',
+    parentMemberId: 'main',
+    workSubpath: 'chal-15',
+  });
+  payload(
+    await a.call('board_update', {
+      challengeId: 'chal-15',
+      summary: `Long analysis\n${'X'.repeat(3500)}`,
+      artifacts: ['solve.py', 'dump.bin'],
+    }),
+  );
+
+  // 1. Compact list mode clips summary, replaces attachments/artifacts arrays with counts, and omits verbose guidance
+  const compactList = payload(await a.call('board_status', { compact: true }));
+  const compact15 = compactList.challenges.find((c) => c.id === 'chal-15');
+  assert.ok(compact15);
+  assert.ok(!Object.hasOwn(compact15, 'description'));
+  assert.ok(!Object.hasOwn(compact15, 'attachments'));
+  assert.ok(!Object.hasOwn(compact15, 'artifacts'));
+  assert.ok(!Object.hasOwn(compact15, 'rejectedHashes'));
+  assert.equal(compact15.attachmentCount, 2);
+  assert.equal(compact15.artifactCount, 2);
+  assert.ok(Buffer.byteLength(compact15.summary, 'utf8') <= 160);
+  assert.ok(compact15.summary.endsWith('...'));
+  assert.deepEqual(compact15.workerHistory, ['fw-vm8', 'fw-vm8-2']);
+  assert.equal(compact15.retryBudgetWarning, true);
+  assert.equal(compact15.reDispatchAudit.dispatchCount, 2);
+  assert.equal(compact15.reDispatchAudit.guidance, undefined);
+
+  // 2. Single-challenge query still returns full summary, attachments, artifacts, and reDispatchAudit.guidance
+  const single15 = payload(await a.call('board_status', { challengeId: 'chal-15', compact: true })).challenges[0];
+  assert.ok(single15.summary.length > 3500);
+  assert.deepEqual(single15.attachments, ['a.bin', 'b.bin']);
+  assert.deepEqual(single15.artifacts, ['solve.py', 'dump.bin']);
+  assert.match(single15.reDispatchAudit.guidance, /Multiple dispatches without solve/);
+
+  // 3. Reusing a historical worker ID (fw-vm8) is denied upfront with a fresh unused suggestion (fw-vm8-3)
+  const denyReused = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'fw-vm8', workSubpath: 'chal-15', task: 'retry vm8' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(denyReused.decision, 'deny');
+  assert.match(denyReused.reason, /already used earlier/i);
+  assert.match(denyReused.reason, /fw-vm8-3/);
+
+  // 4. Reusing a non-CTF worker ID (without workSubpath) observed via lifecycle is also denied
+  await a.emitWorkerLifecycle({
+    runId: 'run-1',
+    phase: 'started',
+    memberId: 'wiki-q1',
+    parentMemberId: 'main',
+  });
+  const denyReusedWiki = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'wiki-q1', modeRef: 'wiki-query@1', task: 'query again' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(denyReusedWiki.decision, 'deny');
+  assert.match(denyReusedWiki.reason, /wiki-q1-2/);
+
+  // 5. Duplicate IDs within a single spawn_team call are denied
+  const denySameBatch = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: {
+        members: [
+          { id: 'fresh-1', workSubpath: 'chal-01', task: 'a' },
+          { id: 'fresh-1', workSubpath: 'chal-02', task: 'b' },
+        ],
+      },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(denySameBatch.decision, 'deny');
+  assert.match(denySameBatch.reason, /Duplicate worker ID "fresh-1"/);
+
+  // 6. Missing/unregistered workSubpath hint explicitly shows overflow count (+3 more) when >12 challenges exist
+  const missingSubpath = await policyHook.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-1',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'fresh-2', task: 'solve' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(missingSubpath.decision, 'deny');
+  assert.match(missingSubpath.reason, /Registered workSubpaths \(15\):/);
+  assert.match(missingSubpath.reason, /\+3 more/);
+
+  // 7. After a host restart (fresh plugin instance), persisted workerHistory still blocks reusing fw-vm8
+  await a.stop();
+  const b = await host(root, { max_active_challenges: 4 });
+  const policyHookB = b.hooks.find((h) => h.id === 'ctf-policy-guard');
+  payload(await b.call('board_status', { compact: true }));
+  const denyAfterRestart = await policyHookB.evaluateToolPermission(
+    {
+      definition: { name: 'spawn_team' },
+      role: 'main',
+      runId: 'run-2',
+      agentSessionId: 'main',
+      arguments: { members: [{ id: 'fw-vm8', workSubpath: 'chal-15', task: 'retry after restart' }] },
+    },
+    { decision: 'allow' },
+  );
+  assert.equal(denyAfterRestart.decision, 'deny');
+  assert.match(denyAfterRestart.reason, /fw-vm8-3/);
+});
