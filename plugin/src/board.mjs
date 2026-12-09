@@ -81,7 +81,10 @@ async function readDescription(filename) {
   }
 }
 
-async function ensureContainedDir(root, candidate) {
+async function ensureContainedDir(root, candidate, createRoot = false) {
+  if (createRoot) {
+    await mkdir(root, { recursive: true });
+  }
   const realRoot = await realpath(root);
   const resolved = path.resolve(candidate);
   const rel = path.relative(realRoot, resolved);
@@ -151,24 +154,30 @@ export async function scanWorkspace(root, extraUserRoot) {
 
 export async function createBoard(workspaceRoot, settings, redact, options = {}) {
   const root = await realpath(workspaceRoot);
+  const sessionRoot = options.sessionDir ? path.resolve(options.sessionDir) : undefined;
+  const stateBoundary = sessionRoot ?? root;
+  const isInside = (base, target) => {
+    const rel = path.relative(base, target);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
   const customStateDir = options.stateDir ? path.resolve(options.stateDir) : undefined;
   if (customStateDir) {
-    const rel = path.relative(root, customStateDir);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      throw fail('INVALID_PATH', 'Board stateDir must stay inside workspace root.');
+    const rel = path.relative(stateBoundary, customStateDir);
+    if (!rel || !isInside(stateBoundary, customStateDir)) {
+      throw fail('INVALID_PATH', 'Board stateDir must stay inside workspace or session root.');
     }
   }
   const customAssetsRoot = options.assetsRoot ? path.resolve(options.assetsRoot) : undefined;
   if (customAssetsRoot) {
-    const rel = path.relative(root, customAssetsRoot);
-    if (rel && (rel.startsWith('..') || path.isAbsolute(rel))) {
-      throw fail('INVALID_PATH', 'Board assetsRoot must stay inside workspace root.');
+    if (!isInside(stateBoundary, customAssetsRoot) && !isInside(root, customAssetsRoot)) {
+      throw fail('INVALID_PATH', 'Board assetsRoot must stay inside workspace or session root.');
     }
   }
   // Create state on first use so starting a Host does not write plugin files.
   const parts = ['.saturn', 'plugins', 'ctf'];
   const stateDirectoryPath = customStateDir ?? path.join(root, ...parts);
   const assetsRoot = customAssetsRoot ?? root;
+  const assetsBoundary = customAssetsRoot && isInside(root, customAssetsRoot) ? root : stateBoundary;
   const filename = path.join(stateDirectoryPath, 'board.json');
   const ledgersDirectoryPath = path.join(stateDirectoryPath, 'ledgers');
   let tail = Promise.resolve();
@@ -188,10 +197,17 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
       }
       return stateDirectoryPath;
     }
-    if (create) return ensureContainedDir(root, stateDirectoryPath);
-    const rel = path.relative(root, stateDirectoryPath);
+    if (create) return ensureContainedDir(stateBoundary, stateDirectoryPath, Boolean(sessionRoot));
+    const baseEntry = await inspect(stateBoundary);
+    if (!baseEntry) return undefined;
+    if (!baseEntry.isDirectory()) throw fail('INVALID_PATH', 'Expected a real board directory.');
+    const realBase = await realpath(stateBoundary);
+    const rel = path.relative(realBase, stateDirectoryPath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw fail('INVALID_PATH', 'Board stateDir must stay inside workspace or session root.');
+    }
     const segments = rel.split(path.sep).filter(Boolean);
-    let current = root;
+    let current = realBase;
     for (const seg of segments) {
       current = path.join(current, seg);
       const entry = await inspect(current);
@@ -275,8 +291,8 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
     change,
     merge,
     directory: () => ensureStateDir(true),
-    ensureAssetsRoot: () => ensureContainedDir(root, assetsRoot),
-    ledgerDirectory: () => ensureContainedDir(root, ledgersDirectoryPath),
+    ensureAssetsRoot: () => ensureContainedDir(assetsBoundary, assetsRoot, Boolean(sessionRoot)),
+    ledgerDirectory: () => ensureContainedDir(stateBoundary, ledgersDirectoryPath, Boolean(sessionRoot)),
     snapshot: async () => redact(await snapshot()),
     update(challengeId, patch) {
       return change((board) => {

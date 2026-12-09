@@ -2259,11 +2259,15 @@ it('ctf_kernel_bootstrap materializes kenv.py with role/symlink guards and drive
   );
   payload(await a.call('scan_workspace'));
 
-  // 1. Coordinator role is rejected
-  matchSubset(await a.call('kernel_bootstrap', { challengeId: 'kchal_01' }, 'main'), {
+  // 1. Coordinator role requires challengeId, writes kenv.py pre-dispatch without containerInstall
+  matchSubset(await a.call('kernel_bootstrap', {}, 'main'), {
     status: 'error',
-    error: { code: 'CHALLENGE_SCOPE_REQUIRED' },
+    error: { code: 'INVALID_INPUT' },
   });
+  const mainBoot = payload(await a.call('kernel_bootstrap', { challengeId: 'kchal_01' }, 'main'));
+  assert.equal(mainBoot.written, true);
+  assert.equal(mainBoot.containerInstall, undefined);
+  await rm(path.join(chalDir, 'kenv.py'));
 
   // 2. Symlink at target path is rejected
   await writeFile(path.join(root, 'outside.py'), '# outside\n', 'utf8');
@@ -2274,30 +2278,82 @@ it('ctf_kernel_bootstrap materializes kenv.py with role/symlink guards and drive
   });
   await rm(path.join(chalDir, 'kenv.py'));
 
-  // 3. Worker materializes kenv.py, second call is idempotent unless overwrite=true
+  // 3. Worker materializes kenv.py + receives containerInstall one-liner; second call is idempotent unless overwrite=true
   const first = payload(await a.call('kernel_bootstrap', {}, 'worker'));
   assert.equal(first.written, true);
   assert.equal(first.alreadyExists, false);
   assert.equal(first.path, 'kenv.py');
   assert.ok(first.bytes > 1000);
+  assert.ok(typeof first.containerInstall === 'string' && first.containerInstall.includes('base64'));
 
   const second = payload(await a.call('kernel_bootstrap', {}, 'worker'));
   assert.equal(second.written, false);
   assert.equal(second.alreadyExists, true);
+  assert.ok(typeof second.containerInstall === 'string');
 
   const overwritten = payload(await a.call('kernel_bootstrap', { overwrite: true }, 'worker'));
   assert.equal(overwritten.written, true);
 
-  // 4. End-to-end kenv.py workflow (init, pack, gdb-cmd, chunk, clean) when python3 is available
+  // 4. External Saturn 0.1.3+ sessionDir outside workspaceRoot works cleanly for board, ledger, and kernel_bootstrap
+  const externalSessionBase = await workspace();
+  const extSessionDir = path.join(externalSessionBase, 'sessions', 'sess-ext-1');
+  const extHost = await host(
+    root,
+    {},
+    {
+      resolveSessionPaths: () => ({
+        sessionDir: extSessionDir,
+        assetsDir: path.join(extSessionDir, 'assets'),
+        pluginDataDir: path.join(extSessionDir, 'plugins', 'ctf'),
+      }),
+      resolveWorkspaceAssignment: async ({ agentSessionId }) =>
+        agentSessionId === 'main'
+          ? { role: 'main' }
+          : { role: 'worker', workSubpath: 'kchal_01' },
+    },
+  );
+  const extScan = payload(await extHost.call('scan_workspace', {}, 'main', 'sess-ext-1'));
+  assert.equal(extScan.challenges[0].id, 'kchal_01');
+  const extFact = payload(
+    await extHost.call(
+      'record_fact',
+      { category: 'target', confidence: 'verified', summary: 'Kernel ext4', evidence: 'file rootfs.img' },
+      'worker',
+      'sess-ext-1',
+    ),
+  );
+  assert.equal(extFact.category, 'target');
+  const extBoot = payload(await extHost.call('kernel_bootstrap', { challengeId: 'kchal_01' }, 'main', 'sess-ext-1'));
+  assert.equal(extBoot.path, 'kenv.py');
+
+  // 5. End-to-end kenv.py workflow (containerInstall, init+config, pack, run, gdb-cmd, chunk, clean) when python3 is available
   const hasPython = await execFileAsync('python3', ['--version'])
     .then(() => true)
     .catch(() => false);
   if (!hasPython) return;
 
-  // Prepare synthetic kernel challenge assets: bzImage (gzipped ELF), rootfs.cpio.gz, run.sh
+  // Verify containerInstall materializes kenv.py inside a separate empty directory
+  const isolatedDir = await workspace();
+  await execFileAsync('sh', ['-c', first.containerInstall], { cwd: isolatedDir });
+  await access(path.join(isolatedDir, 'kenv.py'));
+
+  // Prepare synthetic kernel challenge assets: bzImage (gzipped ELF), rootfs.cpio.gz, config, run.sh
   const fakeElf = Buffer.concat([Buffer.from('\x7fELF'), Buffer.alloc(64, 0x90)]);
   const fakeBzImage = Buffer.concat([Buffer.alloc(32, 0), gzipSync(fakeElf)]);
   await writeFile(path.join(chalDir, 'bzImage'), fakeBzImage);
+  await writeFile(
+    path.join(chalDir, 'config'),
+    [
+      'CONFIG_STATIC_USERMODEHELPER=y',
+      'CONFIG_STATIC_USERMODEHELPER_PATH=""',
+      'CONFIG_RANDOMIZE_BASE=y',
+      'CONFIG_SLAB_FREELIST_HARDENED=y',
+      'CONFIG_IO_URING=y',
+      '# CONFIG_KASAN is not set',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   await writeFile(
     path.join(chalDir, 'run.sh'),
     [
@@ -2350,11 +2406,15 @@ out.write_bytes(gzip.compress(blob))
   assert.equal(initState.arch, 'x86_64');
   assert.equal(initState.kernel, 'bzImage');
   assert.equal(initState.rootfs, 'rootfs.cpio.gz');
+  assert.equal(initState.rootfs_kind, 'cpio');
   assert.equal(initState.run_script, 'run.sh');
   assert.deepEqual(initState.rootfs_modules, ['vuln.ko']);
   assert.equal(initState.mitigations.kaslr, true);
   assert.equal(initState.mitigations.smep, true);
   assert.equal(initState.mitigations.smap, true);
+  assert.equal(initState.kernel_config.usermodehelper_disabled, true);
+  assert.equal(initState.kernel_config.flags.CONFIG_IO_URING, true);
+  assert.equal(initState.kernel_config.flags.CONFIG_KASAN, false);
   assert.equal(initState.vmlinux.extracted, true);
 
   const startSh = await readFile(path.join(chalDir, 'start.sh'), 'utf8');
@@ -2382,6 +2442,23 @@ out.write_bytes(gzip.compress(blob))
   await execFileAsync('python3', ['kenv.py', 'pack', '--skip-compile', '--mode', 'real'], { cwd: chalDir });
   const restoredInit = await readFile(path.join(chalDir, 'rootfs_debug', 'init'), 'utf8');
   assert.ok(restoredInit.includes('setuidgid 1000'));
+
+  // PTY runner test against a mock guest shell script
+  await writeFile(
+    path.join(chalDir, 'mock_qemu.sh'),
+    '#!/bin/sh\nprintf "\\033[32mBoot ok\\033[0m\\n~ $ "\nread -r line\nsh -c "$line"\n',
+    'utf8',
+  );
+  const runOut = await execFileAsync(
+    'python3',
+    ['kenv.py', 'run', '--script', 'mock_qemu.sh', '--cmd', 'echo KENV_PTY_OK', '--timeout', '10'],
+    { cwd: chalDir },
+  );
+  const runRes = JSON.parse(runOut.stdout);
+  assert.equal(runRes.booted, true);
+  assert.equal(runRes.timed_out, false);
+  assert.ok(runRes.output_tail.includes('KENV_PTY_OK'));
+  assert.ok(!runRes.output_tail.includes('\x1b['), 'ANSI escape sequences should be stripped');
 
   // gdb-cmd from sections dump
   const secFile = path.join(chalDir, 'sections.txt');

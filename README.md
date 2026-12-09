@@ -39,7 +39,7 @@ ctf-mode/
 
 1. **角色级工具硬隔离**：
    - 全局禁用 `run_readonly_command`、`run_process`。
-   - `main`（Coordinator）物理封禁 `shell`、`write_file`、`edit_file`、`apply_patch`、`run_process`、`start_process`、`write_process`、`stop_process`、`sandbox_target_*`、`ctf_kernel_bootstrap`，专注选题调度、止损、交 flag 与驱动 Wiki 沉淀。
+   - `main`（Coordinator）物理封禁 `shell`、`write_file`、`edit_file`、`apply_patch`、`run_process`、`start_process`、`write_process`、`stop_process`、`sandbox_target_*`，专注选题调度、止损、交 flag 与驱动 Wiki 沉淀。
    - `worker` 封禁 `ctf_platform_connect`、`ctf_platform_sync`、`ctf_board_init`、`ctf_board_register`、`ctf_scan_workspace`、`ctf_export_writeup`，专注单题攻防与账本记录。
 2. **动态干预与止损**：
    - `team_steer_member` 针对连续卡点、偏离方向或跨题线索定向纠偏；

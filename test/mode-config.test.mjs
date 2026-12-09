@@ -144,9 +144,11 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['worker.md'].includes('list_dir(".")'));
   assert.ok(promptContents['worker.md'].includes('wait_ms'));
   assert.ok(promptContents['worker.md'].includes('timeout_ms'));
+  assert.ok(promptContents['main.md'].includes('ctf_kernel_bootstrap'));
   assert.ok(promptContents['worker.md'].includes('BINARY_FILE'));
   assert.ok(promptContents['worker.md'].includes('ctf_kernel_bootstrap'));
   assert.ok(promptContents['worker.md'].includes('kenv.py'));
+  assert.ok(promptContents['worker.md'].includes('yield_ms'));
   for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
     assert.ok(promptContents['worker.md'].includes(tool), `worker.md must mention ${tool}`);
   }
@@ -174,7 +176,6 @@ it('enforces role-level tool isolation for main and worker including run_process
     'sandbox_target_up',
     'sandbox_target_logs',
     'sandbox_target_down',
-    'ctf_kernel_bootstrap',
   ]) {
     assert.ok(mainDenied.includes(tool), `main must deny ${tool}`);
   }
@@ -191,6 +192,7 @@ it('enforces role-level tool isolation for main and worker including run_process
     'ctf_scan_workspace',
     'ctf_board_status',
     'ctf_query_ledger',
+    'ctf_kernel_bootstrap',
   ]) {
     assert.ok(!mainDenied.includes(kept), `main must keep ${kept}`);
   }
@@ -276,6 +278,7 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   assert.equal(strip(read(sections, sandbox, 'scope')), 'per_run_and_worker');
   assert.equal(strip(read(sections, sandbox, 'image')), 'ghcr.io/saturn-universe/saturn/saturn-sandbox:latest');
   assert.equal(strip(read(sections, sandbox, 'network')), 'bridge');
+  assert.equal(flag(read(sections, sandbox, 'kvm')), true);
   assert.deepEqual(strings(read(sections, sandbox, 'cap_add')), ['SYS_PTRACE']);
   assert.equal(strip(read(sections, sandbox, 'fallback_policy')), 'fail_closed');
   assert.equal(flag(read(sections, sandbox, 'allow_target_services')), true);
