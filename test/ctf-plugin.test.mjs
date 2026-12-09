@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, it } from 'node:test';
+import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import plugin from '../plugin/index.mjs';
 import { boardHtml } from '../plugin/src/view.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const cleanups = [];
 afterEach(async () => {
@@ -2234,4 +2239,180 @@ it('returns actionable CHALLENGE_SCOPE_REQUIRED diagnostics for unbound, unregis
   matchSubset(secretMismatch, { status: 'error', error: { code: 'CHALLENGE_SCOPE_REQUIRED' } });
   assert.ok(!secretMismatch.error.message.includes(secretToken));
   assert.ok(secretMismatch.error.message.includes('[REDACTED]'));
+});
+
+it('ctf_kernel_bootstrap materializes kenv.py with role/symlink guards and drives the minimalist kernel workflow', async () => {
+  const root = await workspace();
+  const chalDir = path.join(root, 'kchal_01');
+  await mkdir(chalDir, { recursive: true });
+  await writeFile(path.join(chalDir, 'README.md'), 'Minimal kernel challenge', 'utf8');
+
+  const a = await host(
+    root,
+    {},
+    {
+      resolveWorkspaceAssignment: async ({ agentSessionId }) =>
+        agentSessionId === 'main'
+          ? { role: 'main' }
+          : { role: 'worker', workSubpath: 'kchal_01' },
+    },
+  );
+  payload(await a.call('scan_workspace'));
+
+  // 1. Coordinator role is rejected
+  matchSubset(await a.call('kernel_bootstrap', { challengeId: 'kchal_01' }, 'main'), {
+    status: 'error',
+    error: { code: 'CHALLENGE_SCOPE_REQUIRED' },
+  });
+
+  // 2. Symlink at target path is rejected
+  await writeFile(path.join(root, 'outside.py'), '# outside\n', 'utf8');
+  await symlink(path.join(root, 'outside.py'), path.join(chalDir, 'kenv.py'));
+  matchSubset(await a.call('kernel_bootstrap', {}, 'worker'), {
+    status: 'error',
+    error: { code: 'INVALID_PATH' },
+  });
+  await rm(path.join(chalDir, 'kenv.py'));
+
+  // 3. Worker materializes kenv.py, second call is idempotent unless overwrite=true
+  const first = payload(await a.call('kernel_bootstrap', {}, 'worker'));
+  assert.equal(first.written, true);
+  assert.equal(first.alreadyExists, false);
+  assert.equal(first.path, 'kenv.py');
+  assert.ok(first.bytes > 1000);
+
+  const second = payload(await a.call('kernel_bootstrap', {}, 'worker'));
+  assert.equal(second.written, false);
+  assert.equal(second.alreadyExists, true);
+
+  const overwritten = payload(await a.call('kernel_bootstrap', { overwrite: true }, 'worker'));
+  assert.equal(overwritten.written, true);
+
+  // 4. End-to-end kenv.py workflow (init, pack, gdb-cmd, chunk, clean) when python3 is available
+  const hasPython = await execFileAsync('python3', ['--version'])
+    .then(() => true)
+    .catch(() => false);
+  if (!hasPython) return;
+
+  // Prepare synthetic kernel challenge assets: bzImage (gzipped ELF), rootfs.cpio.gz, run.sh
+  const fakeElf = Buffer.concat([Buffer.from('\x7fELF'), Buffer.alloc(64, 0x90)]);
+  const fakeBzImage = Buffer.concat([Buffer.alloc(32, 0), gzipSync(fakeElf)]);
+  await writeFile(path.join(chalDir, 'bzImage'), fakeBzImage);
+  await writeFile(
+    path.join(chalDir, 'run.sh'),
+    [
+      '#!/bin/sh',
+      'qemu-system-x86_64 \\',
+      '  -enable-kvm \\',
+      '  -m 64M \\',
+      '  -cpu host,+smep,+smap \\',
+      '  -kernel bzImage \\',
+      '  -initrd rootfs.cpio.gz \\',
+      '  -nographic \\',
+      '  -append "console=ttyS0 oops=panic panic=1 kaslr quiet"',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  // Build a valid newc cpio.gz containing /init and /vuln.ko using python3
+  const buildRootfsScript = `
+import gzip, os, stat, sys
+from pathlib import Path
+src = Path(sys.argv[1])
+out = Path(sys.argv[2])
+def entry(name, mode, data, ino):
+    nb = name.encode() + b'\\x00'
+    hdr = f"070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{0:08x}{len(data):08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(nb):08x}{0:08x}".encode()
+    b = hdr + nb
+    b += b'\\x00' * ((-len(b)) & 3)
+    b += data
+    b += b'\\x00' * ((-len(data)) & 3)
+    return b
+init_sh = b"""#!/bin/sh
+mount -t proc proc /proc
+insmod /vuln.ko
+echo 1 > /proc/sys/kernel/kptr_restrict
+setsid /bin/cttyhack setuidgid 1000 /bin/sh
+"""
+blob = b"".join([
+    entry(".", stat.S_IFDIR | 0o755, b"", 1),
+    entry("init", stat.S_IFREG | 0o755, init_sh, 2),
+    entry("vuln.ko", stat.S_IFREG | 0o644, b"\\x7fELFMOD", 3),
+    entry("TRAILER!!!", 0, b"", 4),
+])
+out.write_bytes(gzip.compress(blob))
+`;
+  await execFileAsync('python3', ['-c', buildRootfsScript, chalDir, path.join(chalDir, 'rootfs.cpio.gz')]);
+
+  const initOut = await execFileAsync('python3', ['kenv.py', 'init', '--extract-vmlinux'], { cwd: chalDir });
+  const initState = JSON.parse(initOut.stdout);
+  assert.equal(initState.arch, 'x86_64');
+  assert.equal(initState.kernel, 'bzImage');
+  assert.equal(initState.rootfs, 'rootfs.cpio.gz');
+  assert.equal(initState.run_script, 'run.sh');
+  assert.deepEqual(initState.rootfs_modules, ['vuln.ko']);
+  assert.equal(initState.mitigations.kaslr, true);
+  assert.equal(initState.mitigations.smep, true);
+  assert.equal(initState.mitigations.smap, true);
+  assert.equal(initState.vmlinux.extracted, true);
+
+  const startSh = await readFile(path.join(chalDir, 'start.sh'), 'utf8');
+  assert.ok(startSh.includes('-r /dev/kvm'), 'start.sh must probe /dev/kvm dynamically');
+  assert.ok(startSh.includes('rootfs.debug.cpio'));
+  assert.ok(startSh.includes('nokaslr'));
+  assert.ok(startSh.includes('qemu64,+smep,+smap'), 'host CPU must downgrade to qemu64 for TCG');
+
+  const initDebug = await readFile(path.join(chalDir, 'init.debug'), 'utf8');
+  assert.ok(initDebug.startsWith('#!/bin/sh\n'), 'init.debug must preserve shebang');
+  assert.ok(initDebug.includes('insmod /vuln.ko'));
+  assert.ok(initDebug.includes('/sys/module/vuln/sections'));
+
+  // Pack (compile if compiler exists, else skip-compile) and verify real-mode init switch
+  const packArgs = initState.compiler ? ['kenv.py', 'pack'] : ['kenv.py', 'pack', '--skip-compile'];
+  const packOut = await execFileAsync('python3', packArgs, { cwd: chalDir });
+  const packResult = JSON.parse(packOut.stdout);
+  assert.equal(packResult.rootfs, 'rootfs.debug.cpio');
+  assert.ok(packResult.rootfs_size > 0);
+  if (initState.compiler) {
+    assert.equal(packResult.compiled.gzip, 'exp.gz');
+    assert.ok(packResult.compiled.gzip_size > 0);
+  }
+
+  await execFileAsync('python3', ['kenv.py', 'pack', '--skip-compile', '--mode', 'real'], { cwd: chalDir });
+  const restoredInit = await readFile(path.join(chalDir, 'rootfs_debug', 'init'), 'utf8');
+  assert.ok(restoredInit.includes('setuidgid 1000'));
+
+  // gdb-cmd from sections dump
+  const secFile = path.join(chalDir, 'sections.txt');
+  await writeFile(
+    secFile,
+    '/sys/module/vuln/sections/.text:0xffffffffc0000000\n/sys/module/vuln/sections/.data:0xffffffffc0002000\n',
+    'utf8',
+  );
+  const gdbOut = await execFileAsync(
+    'python3',
+    ['kenv.py', 'gdb-cmd', 'vuln.ko', '--sections-file', secFile],
+    { cwd: chalDir },
+  );
+  const gdbRes = JSON.parse(gdbOut.stdout);
+  assert.equal(gdbRes.gdb_ex, 'add-symbol-file vuln.ko 0xffffffffc0000000 -s .data 0xffffffffc0002000');
+
+  // chunk upload helper
+  const chunkTarget = initState.compiler ? 'exp.gz' : 'rootfs.cpio.gz';
+  const chunkOut = await execFileAsync('python3', ['kenv.py', 'chunk', chunkTarget, '--json'], { cwd: chalDir });
+  const chunkRes = JSON.parse(chunkOut.stdout);
+  assert.equal(chunkRes.gzip, true);
+  assert.ok(chunkRes.chunk_count >= 1);
+  assert.ok(chunkRes.commands.at(-1).includes('gzip -d'));
+
+  // clean removes temp files while keeping original assets and exp.c
+  const cleanOut = await execFileAsync('python3', ['kenv.py', 'clean'], { cwd: chalDir });
+  const cleanRes = JSON.parse(cleanOut.stdout);
+  assert.ok(cleanRes.removed.includes('rootfs_debug'));
+  assert.ok(cleanRes.removed.includes('rootfs.debug.cpio'));
+  assert.ok(cleanRes.removed.includes('vmlinux'));
+  await access(path.join(chalDir, 'run.sh'));
+  await access(path.join(chalDir, 'rootfs.cpio.gz'));
+  await access(path.join(chalDir, 'exp.c'));
 });

@@ -145,6 +145,8 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['worker.md'].includes('wait_ms'));
   assert.ok(promptContents['worker.md'].includes('timeout_ms'));
   assert.ok(promptContents['worker.md'].includes('BINARY_FILE'));
+  assert.ok(promptContents['worker.md'].includes('ctf_kernel_bootstrap'));
+  assert.ok(promptContents['worker.md'].includes('kenv.py'));
   for (const tool of ['file', 'strings', 'hexdump', 'binwalk']) {
     assert.ok(promptContents['worker.md'].includes(tool), `worker.md must mention ${tool}`);
   }
@@ -172,6 +174,7 @@ it('enforces role-level tool isolation for main and worker including run_process
     'sandbox_target_up',
     'sandbox_target_logs',
     'sandbox_target_down',
+    'ctf_kernel_bootstrap',
   ]) {
     assert.ok(mainDenied.includes(tool), `main must deny ${tool}`);
   }
@@ -209,6 +212,7 @@ it('enforces role-level tool isolation for main and worker including run_process
     'ctf_query_ledger',
     'ctf_board_update',
     'ctf_platform_instance',
+    'ctf_kernel_bootstrap',
     'shell',
     'sandbox_target_up',
     'skill',
@@ -288,6 +292,8 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   const autoApprove = strings(read(sections, pluginSection, 'auto_approve_tools'));
   assert.ok(allowed.includes('ctf_export_writeup'));
   assert.ok(autoApprove.includes('ctf_export_writeup'));
+  assert.ok(allowed.includes('ctf_kernel_bootstrap'));
+  assert.ok(autoApprove.includes('ctf_kernel_bootstrap'));
   for (const t of [...readOnly, ...autoApprove]) {
     assert.ok(allowed.includes(t), `Plugin tool ${t} must be a subset of allowed_tools`);
   }

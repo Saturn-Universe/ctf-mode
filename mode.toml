@@ -48,6 +48,7 @@ denied_tools = [
   "sandbox_target_up",
   "sandbox_target_logs",
   "sandbox_target_down",
+  "ctf_kernel_bootstrap",
 ]
 
 [modes."ctf@1".tools.roles.worker]
@@ -139,6 +140,7 @@ allowed_tools = [
   "ctf_record_fact",
   "ctf_record_hypothesis",
   "ctf_export_writeup",
+  "ctf_kernel_bootstrap",
   "ctf_platform_connect",
   "ctf_platform_sync",
   "ctf_platform_instance",
@@ -156,6 +158,7 @@ auto_approve_tools = [
   "ctf_record_fact",
   "ctf_record_hypothesis",
   "ctf_export_writeup",
+  "ctf_kernel_bootstrap",
 ]
 
 [modes."ctf@1".plugins.ctf.config]

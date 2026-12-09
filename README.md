@@ -21,9 +21,10 @@ ctf-mode/
 │   └── worker.md               # Depth-1/Depth-2 Worker 执行纪律与按需检索
 ├── plugin/
 │   ├── package.json            # saturn-plugin-ctf v0.3.0 (AGPL-3.0-only)
-│   ├── index.mjs               # CTF 插件入口（含 ctf_export_writeup）
+│   ├── index.mjs               # CTF 插件入口（含 ctf_export_writeup、ctf_kernel_bootstrap）
 │   └── src/                    # 看板、账本、平台适配、WebUI 与 writeup 脱敏导出
 ├── assets/
+│   ├── kernel/kenv.py          # 极简内核 Pwn 辅助脚本（解包/调试/打包/GDB/分块上传）
 │   ├── ctf-wiki-schema.md      # CTF 领域 Knowledge Wiki SCHEMA 模板
 │   └── vuln-wiki-schema.md     # CVE + CTF 通用漏洞安全知识库 SCHEMA（ctf-wiki-schema 严格超集）
 ├── scripts/
@@ -38,7 +39,7 @@ ctf-mode/
 
 1. **角色级工具硬隔离**：
    - 全局禁用 `run_readonly_command`、`run_process`。
-   - `main`（Coordinator）物理封禁 `shell`、`write_file`、`edit_file`、`apply_patch`、`run_process`、`start_process`、`write_process`、`stop_process`、`sandbox_target_*`，专注选题调度、止损、交 flag 与驱动 Wiki 沉淀。
+   - `main`（Coordinator）物理封禁 `shell`、`write_file`、`edit_file`、`apply_patch`、`run_process`、`start_process`、`write_process`、`stop_process`、`sandbox_target_*`、`ctf_kernel_bootstrap`，专注选题调度、止损、交 flag 与驱动 Wiki 沉淀。
    - `worker` 封禁 `ctf_platform_connect`、`ctf_platform_sync`、`ctf_board_init`、`ctf_board_register`、`ctf_scan_workspace`、`ctf_export_writeup`，专注单题攻防与账本记录。
 2. **动态干预与止损**：
    - `team_steer_member` 针对连续卡点、偏离方向或跨题线索定向纠偏；

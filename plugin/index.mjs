@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { access, readdir, readFile } from 'node:fs/promises';
+import { access, chmod, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLedgerController } from './src/ledger.mjs';
@@ -1449,6 +1449,61 @@ export default {
     );
 
     const bundledSchemaTemplatePath = fileURLToPath(new URL('../assets/ctf-wiki-schema.md', import.meta.url));
+    const bundledKernelHelperPath = fileURLToPath(new URL('../assets/kernel/kenv.py', import.meta.url));
+    const kernelHelperCommands = [
+      'python3 kenv.py init',
+      'python3 kenv.py pack',
+      'python3 kenv.py gdb-cmd <mod.ko> --text <addr>',
+      'python3 kenv.py chunk exp.gz',
+      'python3 kenv.py clean',
+    ];
+
+    register(
+      'ctf_kernel_bootstrap',
+      'Materialize the bundled minimalist Linux kernel pwn helper (kenv.py) into the active challenge workspace.',
+      schema({
+        challengeId,
+        overwrite: { type: 'boolean' },
+      }),
+      'write',
+      async (input, context, session) => {
+        const assignment = await api.resolveWorkspaceAssignment?.(context);
+        if (assignment?.role === 'main') {
+          throw fail('CHALLENGE_SCOPE_REQUIRED', 'Only challenge workers may materialize kernel helpers.');
+        }
+        const [challenge] = await accessible(session, input.challengeId, context, assignment);
+        const subpath = String(challenge.workSubpath ?? '')
+          .trim()
+          .replaceAll('\\', '/')
+          .replace(/\/+$/, '');
+        if (!subpath || subpath.startsWith('/') || /^[a-zA-Z]:/u.test(subpath)) {
+          throw fail('INVALID_PATH', 'Challenge workSubpath is invalid.');
+        }
+        const challengeDir = await checkedDirectory(session.board.root, subpath.split('/'), false);
+        const targetPath = path.join(challengeDir, 'kenv.py');
+        const existing = await checkFile(targetPath);
+        if (existing && input.overwrite !== true) {
+          return {
+            written: false,
+            alreadyExists: true,
+            challengeId: challenge.id,
+            path: 'kenv.py',
+            commands: kernelHelperCommands,
+          };
+        }
+        const scriptContent = await readFile(bundledKernelHelperPath, 'utf8');
+        await atomicWrite(targetPath, scriptContent);
+        await chmod(targetPath, 0o755).catch(() => {});
+        return {
+          written: true,
+          alreadyExists: false,
+          challengeId: challenge.id,
+          path: 'kenv.py',
+          bytes: Buffer.byteLength(scriptContent, 'utf8'),
+          commands: kernelHelperCommands,
+        };
+      },
+    );
 
     register(
       'ctf_export_writeup',
