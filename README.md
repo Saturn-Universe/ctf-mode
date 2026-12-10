@@ -56,7 +56,7 @@ ctf-mode/
    - `team_steer_member` 针对连续卡点、偏离方向或跨题线索定向纠偏；
    - `team_stop_member` 及时释放低效/无解槽位并立刻回收远程靶机（`ctf_platform_instance(action="stop")`），保留账本进度后按需重派或补位新题。
 4. **运行时调优、传输退避与推理分层**：
-   - `main_effort = "medium"`、`worker_effort = "high"`（对高思考开销模型可在用户 `config.toml` 按需覆写为 `"medium"`）；
+   - `main_effort = "medium"`、`worker_effort = "medium"`（需要更深度推理时可在用户 `config.toml` 按需覆写为 `"high"`）；
    - `model_timeout_ms = 600000`、`tool_timeout_ms = 1800000`、`shell_timeout_ms = 300000`、`max_parallel_tools = 4`；
    - `retry`（10 次模型退避 / 3 次工具调用 + `tool_outcome_policy = "agent_first"` + `base_delay_ms = 3000` / `max_delay_ms = 30000` + `transport_base_delay_ms = 2000` / `transport_max_delay_ms = 30000` 传输级退避）与 `compaction`（`threshold_ratio = 0.72`）；
    - `remote_write = false`（远程网关协同默认只读，按需在服务端 `config.toml` 显式放开）。

@@ -260,7 +260,7 @@ it('enforces role-level tool isolation for main and worker including run_process
 
 it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consistently', async () => {
   assert.equal(strip(read(sections, `${MODE}.reasoning`, 'main_effort')), 'medium');
-  assert.equal(strip(read(sections, `${MODE}.reasoning`, 'worker_effort')), 'high');
+  assert.equal(strip(read(sections, `${MODE}.reasoning`, 'worker_effort')), 'medium');
 
   const team = `${MODE}.team`;
   assert.equal(flag(read(sections, team, 'async_coordinator')), true);

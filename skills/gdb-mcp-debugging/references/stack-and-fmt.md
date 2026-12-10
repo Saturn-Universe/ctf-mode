@@ -39,13 +39,14 @@ Break right at the `call printf` (or `fprintf` / `snprintf`) instruction—NOT i
   "breakpoints": ["pie+0x11a0"],
   "stdin": "MARKER_%p_%p\n",
   "views": ["regs", "fmt_args", "vmmap"],
-  "fmt_count": 48
+  "fmt_count": 64
 }
 ```
 
 What `fmt_args` gives you directly:
-- `args`: x86-64 System V ABI mapping (`arg1=$rsi` .. `arg5=$r9`, `arg6=[$rsp+0x0]`, `arg7=[$rsp+0x8]`, ...) with region annotations (`pie+0x...`, `libc+0x...`, `[stack]`, `[heap]`).
-- `pointer_chains`: pre-computed `argN (src) -> argM (addr)` links showing which stack slots hold pointers to other stack argument slots (essential when the format buffer lives in `.bss`/heap rather than on the stack).
+- `args`: x86-64 System V ABI mapping (`arg1=$rsi` .. `arg5=$r9`, `arg6=[$rsp+0x0]`, `arg7=[$rsp+0x8]`, ..., default 64 slots) with region annotations (`pie+0x...`, `libc+0x...`, `[stack]`, `[heap]`).
+- `pointer_chains`: pre-computed 1-hop `argN (src) -> argM (addr)` links showing which stack slots hold pointers to other stack argument slots.
+- `two_hop_chains`: pre-computed 2-hop `argA (src) -> argB (addrB) -> argC (addrC)` links for non-stack (BSS/heap) format strings—use these directly instead of writing manual `%p.%p` scanning scripts.
 
 ### Best Practices
 - Always pass a distinctive `stdin` marker (e.g. `0x4141414141414141`) so you can confirm the exact argument index without guessing.

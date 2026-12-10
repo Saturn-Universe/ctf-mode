@@ -845,11 +845,12 @@ class GdbBridge:
             slots.append(entry)
         return slots
 
-    def _inspect_fmt_args(self, count=48):
+    def _inspect_fmt_args(self, count=64):
         """
         x86-64 System V ABI printf() argument map:
           arg1=$rsi, arg2=$rdx, arg3=$rcx, arg4=$r8, arg5=$r9, arg6=[$rsp+0x0], arg7=[$rsp+0x8]...
-        Also highlights stack pointer chains (argN -> stack slot argM) for non-stack format strings.
+        Also highlights 1-hop (argN -> argM) and 2-hop (argA -> argB -> argC) stack pointer chains
+        for non-stack (BSS/heap) format strings.
         """
         self._refresh_maps()
         arch = gdb.selected_frame().architecture().name()
@@ -891,6 +892,7 @@ class GdbBridge:
             })
 
         chains = []
+        arg_by_num = {a["arg"]: a for a in args}
         for a in args:
             v = a.pop("val_int")
             if v in addr_to_arg:
@@ -900,16 +902,31 @@ class GdbBridge:
             elif a.get("region") == "[stack]":
                 # Check if pointing to a stack slot beyond our window or unaligned
                 diff = v - rsp
-                if 0 <= diff < 0x400 and diff % ptr_size == 0:
+                if 0 <= diff < 0x600 and diff % ptr_size == 0:
                     target_arg = stack_start_arg + (diff // ptr_size)
                     a["points_to_arg"] = target_arg
                     chains.append(f"arg{a['arg']} ({a['src']}) -> arg{target_arg} ({hex_addr(v)})")
             if a.get("region") is None:
                 a.pop("region", None)
 
+        two_hop_chains = []
+        for a in args:
+            mid_num = a.get("points_to_arg")
+            if mid_num is None:
+                continue
+            mid = arg_by_num.get(mid_num)
+            if not mid:
+                continue
+            end_num = mid.get("points_to_arg")
+            if end_num is not None and end_num != a["arg"] and end_num != mid_num:
+                two_hop_chains.append(
+                    f"arg{a['arg']} ({a['src']}) -> arg{mid_num} ({a['value']}) -> arg{end_num} ({mid['value']})"
+                )
+
         return {
             "rsp": hex_addr(rsp),
             "pointer_chains": chains,
+            "two_hop_chains": two_hop_chains,
             "args": args,
         }
 
@@ -995,7 +1012,7 @@ class GdbBridge:
                 elif v == "stack":
                     result["stack"] = self._inspect_stack(count=count)
                 elif v == "fmt_args":
-                    result["fmt_args"] = self._inspect_fmt_args(count=params.get("fmt_count", max(count, 44)))
+                    result["fmt_args"] = self._inspect_fmt_args(count=params.get("fmt_count", max(count, 64)))
                 elif v == "telescope":
                     result["telescope"] = self._inspect_telescope(params.get("addr", "$rsp"), count=count)
                 elif v == "memory":
@@ -1069,7 +1086,7 @@ class GdbBridge:
         insp = self.handle_inspect({
             "views": views,
             "count": params.get("count", 24),
-            "fmt_count": params.get("fmt_count", 48),
+            "fmt_count": params.get("fmt_count", 64),
             "disasm_count": params.get("disasm_count", 10),
             "addr": params.get("addr"),
             "size": params.get("size", 64),

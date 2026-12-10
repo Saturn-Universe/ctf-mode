@@ -146,14 +146,15 @@ test(
           views: ['regs', 'vmmap', 'fmt_args', 'memory'],
           addr: 'food',
           size: 16,
-          fmt_count: 44,
           timeout_ms: 15000,
         },
         { containerId: cid, runId: 'ctf-test-run', memberId: 'worker-1' },
       );
       assert.equal(snap.patch_info.patched, true);
       assert.match(snap.inspect.state.pc_loc, /^pie\+0xb27$/);
+      assert.equal(snap.inspect.fmt_args.args.length, 64);
       assert.ok(snap.inspect.fmt_args.pointer_chains.length > 0);
+      assert.ok(Array.isArray(snap.inspect.fmt_args.two_hop_chains));
       assert.ok(snap.inspect.memory.hexdump.includes('BBBB'));
     } finally {
       await manager.closeAll();
