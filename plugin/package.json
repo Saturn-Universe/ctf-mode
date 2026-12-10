@@ -1,9 +1,12 @@
 {
   "name": "saturn-plugin-ctf",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "AGPL-3.0-only",
   "type": "module",
   "main": "./index.mjs",
+  "bin": {
+    "ctf-gdb-mcp": "./src/gdb/mcp.mjs"
+  },
   "engines": {
     "node": ">=26.0.0"
   }

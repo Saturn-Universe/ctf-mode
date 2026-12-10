@@ -33,6 +33,8 @@ import {
   resolveContainedOutputPath,
   resolveEventSegment,
 } from './src/writeup.mjs';
+import { GdbSessionManager } from './src/gdb/session-manager.mjs';
+import { registerGdbTools } from './src/gdb/tools.mjs';
 
 const source = { kind: 'plugin', sourceId: 'ctf' };
 const string = { type: 'string', minLength: 1, maxLength: 4096 };
@@ -47,6 +49,7 @@ const schema = (properties, required = []) => ({
   required,
 });
 const mainScope = { scope: { kind: 'role', roles: ['main'] } };
+const workerScope = { scope: { kind: 'role', roles: ['worker'] } };
 const good = (data, effect = 'none') => ({
   effect,
   outcome: { status: 'success', content: [{ type: 'text', text: JSON.stringify(data) }], data },
@@ -299,6 +302,14 @@ export default {
     const ledgerTurnSnapshots = new Map();
     const mainSyncedRuns = new Set();
     const pendingMainSyncs = new Map();
+    const gdbManager = new GdbSessionManager({
+      autoPatchLibc: config.gdb_auto_patch_libc ?? true,
+      defaultTimeoutMs: config.gdb_timeout_ms ?? 15000,
+      maxSessionsPerWorker: config.gdb_max_sessions_per_worker ?? 3,
+      dockerBin: config.gdb_docker_bin ?? 'docker',
+      gdbBin: config.gdb_bin ?? 'gdb',
+      allowLocalFallback: config.gdb_allow_local_fallback ?? true,
+    });
     const MAX_LEDGER_TURN_SNAPSHOTS = 256;
     const COMPACT_SUMMARY_MAX_BYTES = 160;
     const MAIN_WORKSPACE_READ_TOOLS = new Set(['list_dir', 'glob', 'read_file', 'grep', 'view_image']);
@@ -2414,7 +2425,19 @@ export default {
       mainScope,
     );
 
-    api.onWorkerLifecycle?.(async (event) => {
+      registerGdbTools(
+        api,
+        gdbManager,
+        (context) => ({
+          runId: context?.runId,
+          agentSessionId: context?.agentSessionId,
+          memberId: context?.agentSessionId ? agentMemberIds.get(context.agentSessionId) : undefined,
+          localCwd: api.workspaceRoot,
+        }),
+        { source, toolOptions: workerScope },
+      );
+
+      api.onWorkerLifecycle?.(async (event) => {
       await trackRunActivity(event.runId, event.sessionId);
       recordUsedMemberId(event.runId, event.memberId);
       if (event.phase === 'started') {
@@ -2422,6 +2445,9 @@ export default {
         workerTerminations.delete(event.memberId);
       } else if (event.phase === 'completed') {
         workerStartedAt.delete(event.memberId);
+        if (event.runId && event.memberId) {
+          await gdbManager.closeForWorker(event.runId, event.memberId);
+        }
         if (event.status === 'failed' || event.status === 'interrupted') {
           if (workerTerminations.size >= 256) {
             const oldest = workerTerminations.keys().next().value;
@@ -2694,6 +2720,7 @@ export default {
     api.onDispose(async () => {
       disposed = true;
       api.reportStatus?.(undefined);
+      await gdbManager.closeAll();
       await service.dispose();
       await Promise.allSettled([...sessionPlatformQueues.values(), ...leasePoolQueues.values()]);
       await Promise.all(

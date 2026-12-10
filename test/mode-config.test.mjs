@@ -188,6 +188,13 @@ it('enforces role-level tool isolation for main and worker including run_process
     'sandbox_target_up',
     'sandbox_target_logs',
     'sandbox_target_down',
+    'gdb_snapshot',
+    'gdb_open',
+    'gdb_break',
+    'gdb_exec',
+    'gdb_inspect',
+    'gdb_eval',
+    'gdb_close',
   ]) {
     assert.ok(mainDenied.includes(tool), `main must deny ${tool}`);
   }
@@ -227,6 +234,13 @@ it('enforces role-level tool isolation for main and worker including run_process
     'ctf_board_update',
     'ctf_platform_instance',
     'ctf_kernel_bootstrap',
+    'gdb_snapshot',
+    'gdb_open',
+    'gdb_break',
+    'gdb_exec',
+    'gdb_inspect',
+    'gdb_eval',
+    'gdb_close',
     'shell',
     'sandbox_target_up',
     'skill',
@@ -293,7 +307,15 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   assert.equal(strip(read(sections, sandbox, 'network')), 'bridge');
   assert.equal(flag(read(sections, sandbox, 'kvm')), true);
   assert.deepEqual(strings(read(sections, sandbox, 'cap_add')), ['SYS_PTRACE']);
-  assert.deepEqual(strings(read(sections, sandbox, 'snapshot_exclude')), []);
+  assert.deepEqual(strings(read(sections, sandbox, 'snapshot_exclude')), [
+    '.saturn-gdb-cache',
+    'debs',
+    'glibc223',
+    'libcdir',
+    'env',
+    'run',
+    '__pycache__',
+  ]);
   assert.equal(strip(read(sections, sandbox, 'fallback_policy')), 'fail_closed');
   assert.equal(flag(read(sections, sandbox, 'allow_target_services')), true);
   assert.equal(flag(read(sections, sandbox, 'worker_allow_target_services')), true);
@@ -308,6 +330,11 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   const readOnly = strings(read(sections, pluginSection, 'read_only_tools'));
   const autoApprove = strings(read(sections, pluginSection, 'auto_approve_tools'));
   assert.ok(allowed.includes('ctf_export_writeup'));
+  for (const gdbTool of ['gdb_snapshot', 'gdb_open', 'gdb_break', 'gdb_exec', 'gdb_inspect', 'gdb_eval', 'gdb_close']) {
+    assert.ok(allowed.includes(gdbTool), `plugins.ctf.allowed_tools must include ${gdbTool}`);
+    assert.ok(autoApprove.includes(gdbTool), `plugins.ctf.auto_approve_tools must include ${gdbTool}`);
+  }
+  assert.ok(readOnly.includes('gdb_inspect'), 'plugins.ctf.read_only_tools must include gdb_inspect');
   assert.ok(autoApprove.includes('ctf_export_writeup'));
   assert.ok(allowed.includes('ctf_kernel_bootstrap'));
   assert.ok(autoApprove.includes('ctf_kernel_bootstrap'));

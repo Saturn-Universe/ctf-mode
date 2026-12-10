@@ -48,6 +48,13 @@ denied_tools = [
   "sandbox_target_up",
   "sandbox_target_logs",
   "sandbox_target_down",
+  "gdb_snapshot",
+  "gdb_open",
+  "gdb_break",
+  "gdb_exec",
+  "gdb_inspect",
+  "gdb_eval",
+  "gdb_close",
 ]
 
 [modes."ctf@1".tools.roles.worker]
@@ -111,7 +118,15 @@ network = "bridge"
 kvm = true
 cap_add = ["SYS_PTRACE"]
 tmpfs_size_mb = 512
-snapshot_exclude = []
+snapshot_exclude = [
+  ".saturn-gdb-cache",
+  "debs",
+  "glibc223",
+  "libcdir",
+  "env",
+  "run",
+  "__pycache__",
+]
 fallback_policy = "fail_closed"
 allow_target_services = true
 worker_allow_target_services = true
@@ -147,10 +162,18 @@ allowed_tools = [
   "ctf_platform_sync",
   "ctf_platform_instance",
   "ctf_platform_submit",
+  "gdb_snapshot",
+  "gdb_open",
+  "gdb_break",
+  "gdb_exec",
+  "gdb_inspect",
+  "gdb_eval",
+  "gdb_close",
 ]
 read_only_tools = [
   "ctf_board_status",
   "ctf_query_ledger",
+  "gdb_inspect",
 ]
 auto_approve_tools = [
   "ctf_scan_workspace",
@@ -161,6 +184,13 @@ auto_approve_tools = [
   "ctf_record_hypothesis",
   "ctf_export_writeup",
   "ctf_kernel_bootstrap",
+  "gdb_snapshot",
+  "gdb_open",
+  "gdb_break",
+  "gdb_exec",
+  "gdb_inspect",
+  "gdb_eval",
+  "gdb_close",
 ]
 
 [modes."ctf@1".plugins.ctf.config]
@@ -173,3 +203,6 @@ max_remote_instances = 1
 instance_cooldown_ms = 30000
 auto_stop_on_solve = true
 wiki_raw_dir = ".saturn-wiki/raw/ctf"
+gdb_auto_patch_libc = true
+gdb_timeout_ms = 15000
+gdb_max_sessions_per_worker = 3
