@@ -43,7 +43,7 @@ Break right at the `call printf` (or `fprintf` / `snprintf`) instruction—NOT i
 }
 ```
 
-What `fmt_args` gives you directly:
+What `fmt_args` gives you directly (and is **auto-included** whenever `$pc` is stopped at a `call *printf` instruction even if omitted from `views`):
 - `args`: x86-64 System V ABI mapping (`arg1=$rsi` .. `arg5=$r9`, `arg6=[$rsp+0x0]`, `arg7=[$rsp+0x8]`, ..., default 64 slots) with region annotations (`pie+0x...`, `libc+0x...`, `[stack]`, `[heap]`).
 - `pointer_chains`: pre-computed 1-hop `argN (src) -> argM (addr)` links showing which stack slots hold pointers to other stack argument slots.
 - `two_hop_chains`: pre-computed 2-hop `argA (src) -> argB (addrB) -> argC (addrC)` links for non-stack (BSS/heap) format strings—use these directly instead of writing manual `%p.%p` scanning scripts.

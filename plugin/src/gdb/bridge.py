@@ -992,8 +992,15 @@ class GdbBridge:
             "note": "pwndbg not loaded in container; use gdb_inspect(views=['memory'], addr=heap_base) for raw chunk inspection",
         }
 
+    def _is_printf_call_site(self):
+        try:
+            insn = strip_ansi(gdb.execute("x/1i $pc", to_string=True))
+            return bool(re.search(r"\b(?:call|bl|blx)\b[^\n]*(?:printf|fprintf|snprintf|dprintf|vprintf)", insn, re.IGNORECASE))
+        except Exception:
+            return False
+
     def handle_inspect(self, params):
-        views = params.get("views") or ["regs", "disasm", "stack"]
+        views = list(params.get("views") or ["regs", "disasm", "stack"])
         count = int(params.get("count", 24))
         state = self._state_summary()
         result = {"state": state}
@@ -1001,6 +1008,10 @@ class GdbBridge:
             result["exited"] = True
             result["note"] = "Inferior is not running (process exited before or without hitting breakpoint). Check exec.target_stdout and exec.gdb_output."
             return result
+        auto_included = []
+        if "fmt_args" not in views and self._is_printf_call_site():
+            views.append("fmt_args")
+            auto_included.append("fmt_args")
         for v in views:
             try:
                 if v == "regs":
@@ -1025,6 +1036,8 @@ class GdbBridge:
                     result[v] = f"unsupported view: {v}"
             except Exception as exc:
                 result[v] = {"error": str(exc)}
+        if auto_included:
+            result["auto_included_views"] = auto_included
         return result
 
     def handle_eval(self, params):

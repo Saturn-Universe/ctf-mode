@@ -143,7 +143,7 @@ test(
           binary: '/workspace/pwn',
           breakpoints: ['pie+0xb27'],
           stdin: 'AAAA\nBBBB\n',
-          views: ['regs', 'vmmap', 'fmt_args', 'memory'],
+          views: ['regs', 'vmmap', 'memory'],
           addr: 'food',
           size: 16,
           timeout_ms: 15000,
@@ -152,6 +152,7 @@ test(
       );
       assert.equal(snap.patch_info.patched, true);
       assert.match(snap.inspect.state.pc_loc, /^pie\+0xb27$/);
+      assert.deepEqual(snap.inspect.auto_included_views, ['fmt_args']);
       assert.equal(snap.inspect.fmt_args.args.length, 64);
       assert.ok(snap.inspect.fmt_args.pointer_chains.length > 0);
       assert.ok(Array.isArray(snap.inspect.fmt_args.two_hop_chains));
