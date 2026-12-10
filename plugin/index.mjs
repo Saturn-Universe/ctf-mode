@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { access, readdir, readFile } from 'node:fs/promises';
+import { access, chmod, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { createLedgerController, DEFAULT_LEDGER_MAX_BYTES, renderLedgerXml } from './src/ledger.mjs';
 import {
   atomicWrite,
@@ -2263,6 +2264,87 @@ export default {
     );
 
     const bundledSchemaTemplatePath = fileURLToPath(new URL('../assets/ctf-wiki-schema.md', import.meta.url));
+    const bundledKernelHelperPath = fileURLToPath(new URL('../assets/kernel/kenv.py', import.meta.url));
+    const kernelHelperCommands = [
+      'python3 kenv.py init',
+      'python3 kenv.py pack',
+      'python3 kenv.py run --cmd "id; /exp"',
+      'python3 kenv.py gdb-cmd <mod.ko> --text <addr>',
+      'python3 kenv.py chunk exp.gz',
+      'python3 kenv.py clean',
+    ];
+
+    async function resolveChallengeDirectory(board, segments) {
+      const candidates = [board.root];
+      if (board.assetsRoot && path.resolve(board.assetsRoot) !== path.resolve(board.root)) {
+        candidates.unshift(board.assetsRoot);
+      }
+      let lastError;
+      for (const base of candidates) {
+        try {
+          return await checkedDirectory(base, segments, false);
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      throw lastError ?? fail('INVALID_PATH', 'Challenge directory not found.');
+    }
+
+    register(
+      'ctf_kernel_bootstrap',
+      'Materialize the bundled minimalist Linux kernel pwn helper (kenv.py) into a challenge workspace (pre-dispatch for Coordinator so worker containers inherit it, or with an in-container install command for an already-running Worker).',
+      schema({
+        challengeId,
+        overwrite: { type: 'boolean' },
+      }),
+      'write',
+      async (input, context, session) => {
+        const assignment = await api.resolveWorkspaceAssignment?.(context);
+        if (assignment?.role === 'main' && !input.challengeId) {
+          throw fail('INVALID_INPUT', 'Provide challengeId when bootstrapping kernel helpers from Coordinator.');
+        }
+        const [challenge] = await accessible(session, input.challengeId, context, assignment);
+        const subpath = String(challenge.workSubpath ?? '')
+          .trim()
+          .replaceAll('\\', '/')
+          .replace(/\/+$/, '');
+        if (!subpath || subpath.startsWith('/') || /^[a-zA-Z]:/u.test(subpath)) {
+          throw fail('INVALID_PATH', 'Challenge workSubpath is invalid.');
+        }
+        const challengeDir = await resolveChallengeDirectory(session.board, subpath.split('/'));
+        const targetPath = path.join(challengeDir, 'kenv.py');
+        const existing = await checkFile(targetPath);
+        const scriptContent = await readFile(bundledKernelHelperPath, 'utf8');
+        let written = false;
+        let alreadyExists = Boolean(existing);
+        if (!existing || input.overwrite === true) {
+          await atomicWrite(targetPath, scriptContent);
+          await chmod(targetPath, 0o755).catch(() => {});
+          written = true;
+          alreadyExists = false;
+        }
+        const isWorker = assignment?.role !== 'main';
+        const containerInstall = isWorker
+          ? `python3 -c 'import base64,gzip,pathlib;p=pathlib.Path("kenv.py");p.write_bytes(gzip.decompress(base64.b64decode("${gzipSync(Buffer.from(scriptContent, 'utf8'), { level: 9 }).toString('base64')}")));p.chmod(0o755)'`
+          : undefined;
+        return {
+          written,
+          alreadyExists,
+          challengeId: challenge.id,
+          path: 'kenv.py',
+          bytes: Buffer.byteLength(scriptContent, 'utf8'),
+          commands: kernelHelperCommands,
+          ...(containerInstall
+            ? {
+                containerInstall,
+                note: 'If kenv.py is not yet visible in /workspace (isolated container snapshot), run containerInstall once in shell to materialize /workspace/kenv.py.',
+              }
+            : {
+                note: 'Materialized on host before spawn_team; newly spawned worker containers will inherit /workspace/kenv.py automatically.',
+              }),
+        };
+      },
+    );
 
     register(
       'ctf_export_writeup',

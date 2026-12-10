@@ -108,6 +108,7 @@ backend = "docker"
 scope = "per_run_and_worker"
 image = "ghcr.io/saturn-universe/saturn/saturn-sandbox:latest"
 network = "bridge"
+kvm = true
 cap_add = ["SYS_PTRACE"]
 tmpfs_size_mb = 512
 snapshot_exclude = []
@@ -141,6 +142,7 @@ allowed_tools = [
   "ctf_record_fact",
   "ctf_record_hypothesis",
   "ctf_export_writeup",
+  "ctf_kernel_bootstrap",
   "ctf_platform_connect",
   "ctf_platform_sync",
   "ctf_platform_instance",
@@ -158,6 +160,7 @@ auto_approve_tools = [
   "ctf_record_fact",
   "ctf_record_hypothesis",
   "ctf_export_writeup",
+  "ctf_kernel_bootstrap",
 ]
 
 [modes."ctf@1".plugins.ctf.config]

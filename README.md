@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/ctf-mode-pixel-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/ctf-mode-pixel-light.svg">
-    <img src="assets/ctf-mode-pixel-light.svg" width="128" height="128" alt="">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ctf-mode-bit-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/ctf-mode-bit-light.png">
+    <img src="assets/ctf-mode-bit-light.png" width="128" height="128" alt="">
   </picture>
 </p>
 
@@ -21,9 +21,10 @@ ctf-mode/
 │   └── worker.md               # Depth-1/Depth-2 Worker 执行纪律与按需检索
 ├── plugin/
 │   ├── package.json            # saturn-plugin-ctf v0.3.0 (AGPL-3.0-only)
-│   ├── index.mjs               # CTF 插件入口（含 ctf_export_writeup）
+│   ├── index.mjs               # CTF 插件入口（含 ctf_export_writeup、ctf_kernel_bootstrap）
 │   └── src/                    # 看板、账本、平台适配、WebUI 与 writeup 脱敏导出
 ├── assets/
+│   ├── kernel/kenv.py          # 极简内核 Pwn 辅助脚本（解包/调试/打包/GDB/分块上传）
 │   ├── ctf-wiki-schema.md      # CTF 领域 Knowledge Wiki SCHEMA 模板
 │   └── vuln-wiki-schema.md     # CVE + CTF 通用漏洞安全知识库 SCHEMA（ctf-wiki-schema 严格超集）
 ├── scripts/

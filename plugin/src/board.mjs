@@ -633,11 +633,14 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
   const root = await realpath(workspaceRoot);
   const sessionAnchor = options.sessionDir ? await canonicalizeTarget(options.sessionDir) : undefined;
   const stateAnchor = sessionAnchor ?? root;
-  const assetsAnchor = sessionAnchor ?? root;
+  const isInside = (base, target) => {
+    const rel = path.relative(base, target);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
   const customStateDir = options.stateDir ? await canonicalizeTarget(options.stateDir) : undefined;
   if (customStateDir) {
     const rel = path.relative(stateAnchor, customStateDir);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (!rel || !isInside(stateAnchor, customStateDir)) {
       throw fail(
         'INVALID_PATH',
         sessionAnchor
@@ -648,8 +651,7 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
   }
   const customAssetsRoot = options.assetsRoot ? await canonicalizeTarget(options.assetsRoot) : undefined;
   if (customAssetsRoot) {
-    const rel = path.relative(assetsAnchor, customAssetsRoot);
-    if (rel && (rel.startsWith('..') || path.isAbsolute(rel))) {
+    if (!isInside(stateAnchor, customAssetsRoot) && !isInside(root, customAssetsRoot)) {
       throw fail(
         'INVALID_PATH',
         sessionAnchor
@@ -662,6 +664,7 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
   const parts = ['.saturn', 'plugins', 'ctf'];
   const stateDirectoryPath = customStateDir ?? path.join(root, ...parts);
   const assetsRoot = customAssetsRoot ?? root;
+  const assetsAnchor = customAssetsRoot && isInside(root, customAssetsRoot) ? root : stateAnchor;
   const filename = path.join(stateDirectoryPath, 'board.json');
   const ledgersDirectoryPath = path.join(stateDirectoryPath, 'ledgers');
   let tail = Promise.resolve();
@@ -810,7 +813,7 @@ export async function createBoard(workspaceRoot, settings, redact, options = {})
     merge,
     directory: () => ensureStateDir(true),
     ensureAssetsRoot: () =>
-      ensureContainedDir(assetsAnchor, assetsRoot, { createAnchor: Boolean(sessionAnchor) }),
+      ensureContainedDir(assetsAnchor, assetsRoot, { createAnchor: Boolean(sessionAnchor) && assetsAnchor !== root }),
     ledgerDirectory: () =>
       ensureContainedDir(stateAnchor, ledgersDirectoryPath, { createAnchor: Boolean(sessionAnchor) }),
     snapshot: async () => redact(await snapshot()),
