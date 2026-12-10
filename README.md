@@ -18,7 +18,9 @@ ctf-mode/
 ├── prompts/
 │   ├── instructions.md         # 全局 CTF 与 Wiki 脱敏纪律
 │   ├── main.md                 # Coordinator 策略（动态干预决策树 + Wiki 闭环编排）
-│   └── worker.md               # Depth-1/Depth-2 Worker 执行纪律与按需检索
+│   └── worker.md               # Depth-1/Depth-2 Worker 执行纪律（强制 GDB-MCP 调试与按需检索）
+├── skills/
+│   └── gdb-mcp-debugging/      # 专用 GDB-MCP 调试规范 Skill（含 4 份按需加载的参考手册）
 ├── plugin/
 │   ├── package.json            # saturn-plugin-ctf v0.4.0 (AGPL-3.0-only，含 bin: ctf-gdb-mcp)
 │   ├── index.mjs               # CTF 插件入口（含 ctf_export_writeup、ctf_kernel_bootstrap 与 7 个 gdb_* 工具）
@@ -49,11 +51,12 @@ ctf-mode/
    - 默认内置 **`auto_patch_libc = true`**：自动识别题目自带 `libc.so.6` 并拉取/缓存对应 `ld.so` + `patchelf` 到可执行的 `/workspace/.saturn-gdb-cache/`（适配容器 `/tmp noexec`，并已加入 `snapshot_exclude` 避免触发 8 MiB 快照上限）。
    - 支持 `pie+0x...`/`libc+0x...`/裸符号断点，以及 `regs`/`vmmap`/`disasm`/`stack`/`fmt_args`（自动标注 x86-64 `printf` 参数位与栈指针链）/`telescope`/`memory`/`heap` 结构化视图。
    - 同套内核亦可通过 `node plugin/src/gdb/mcp.mjs` 作为零依赖独立 Stdio MCP Server 使用。
+   - 配套专用工具 Skill `skills/gdb-mcp-debugging/`（不遮蔽用户自定义领域 Skill），规范 5 步调试闭环、会话回收与 `stack-and-fmt` / `heap-debugging` / `attach-and-core` / `kernel-remote` 四类按需参考手册。
 3. **动态干预与止损**：
    - `team_steer_member` 针对连续卡点、偏离方向或跨题线索定向纠偏；
    - `team_stop_member` 及时释放低效/无解槽位并立刻回收远程靶机（`ctf_platform_instance(action="stop")`），保留账本进度后按需重派或补位新题。
 4. **运行时调优、传输退避与推理分层**：
-   - `main_effort = "medium"`、`worker_effort = "high"`（对高思考开销模型可在用户 `config.toml` 按需覆写为 `"medium"`）；
+   - `main_effort = "medium"`、`worker_effort = "medium"`（需要更深度推理时可在用户 `config.toml` 按需覆写为 `"high"`）；
    - `model_timeout_ms = 600000`、`tool_timeout_ms = 1800000`、`shell_timeout_ms = 300000`、`max_parallel_tools = 4`；
    - `retry`（10 次模型退避 / 3 次工具调用 + `tool_outcome_policy = "agent_first"` + `base_delay_ms = 3000` / `max_delay_ms = 30000` + `transport_base_delay_ms = 2000` / `transport_max_delay_ms = 30000` 传输级退避）与 `compaction`（`threshold_ratio = 0.72`）；
    - `remote_write = false`（远程网关协同默认只读，按需在服务端 `config.toml` 显式放开）。

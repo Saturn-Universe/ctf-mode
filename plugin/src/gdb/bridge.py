@@ -315,6 +315,8 @@ class GdbBridge:
         self.max_output_chars = 12000
         self.bases = {}
         self.maps = []
+        self._at_initial_starti = False
+        self._logical_breakpoints = []
         self._setup_gdb_defaults()
 
     def _setup_gdb_defaults(self):
@@ -602,10 +604,13 @@ class GdbBridge:
             gdb.execute(f"set args {escaped}", to_string=True)
 
         out = ""
+        self._at_initial_starti = False
+        self._logical_breakpoints = []
         if mode == "launch":
             self._ensure_pty()
             out, _ = self._exec_with_timeout("starti", timeout_ms=params.get("timeout_ms", 10000))
             self._refresh_maps()
+            self._at_initial_starti = True
         elif mode == "attach":
             pid = int(params["pid"])
             out, _ = self._exec_with_timeout(f"attach {pid}", timeout_ms=params.get("timeout_ms", 10000))
@@ -619,7 +624,7 @@ class GdbBridge:
         else:
             raise ValueError(f"unsupported mode: {mode}")
 
-        return {
+        resp = {
             "mode": mode,
             "binary": self.binary,
             "effective_binary": self.effective_binary,
@@ -627,6 +632,12 @@ class GdbBridge:
             "state": self._state_summary(),
             "gdb_output": out[:2000],
         }
+        if mode == "launch":
+            resp["next_step_hint"] = (
+                "Process is already started and stopped at entry (starti) with live PIE/libc mappings. "
+                "Set breakpoints via gdb_break, then call gdb_exec(action='continue') (do NOT call action='run')."
+            )
+        return resp
 
     def handle_break(self, params):
         action = params.get("action", "set")
@@ -647,8 +658,13 @@ class GdbBridge:
             num = params.get("number")
             if num is None:
                 gdb.execute("delete breakpoints", to_string=True)
+                self._logical_breakpoints = []
             else:
-                gdb.execute(f"delete {int(num)}", to_string=True)
+                target_num = int(num)
+                gdb.execute(f"delete {target_num}", to_string=True)
+                self._logical_breakpoints = [
+                    bp for bp in self._logical_breakpoints if bp.get("number") != target_num
+                ]
             return {"deleted": num if num is not None else "all"}
 
         if action in ("set", "watch"):
@@ -667,6 +683,13 @@ class GdbBridge:
                         bps[-1].condition = str(params["condition"])
             bps = gdb.breakpoints() or []
             last = bps[-1] if bps else None
+            if action == "set" and last is not None:
+                self._logical_breakpoints.append({
+                    "number": last.number,
+                    "location": loc,
+                    "temporary": bool(params.get("temporary")),
+                    "condition": params.get("condition"),
+                })
             return {
                 "requested": loc,
                 "resolved": resolved,
@@ -680,8 +703,6 @@ class GdbBridge:
         action = params.get("action", "continue")
         timeout_ms = int(params.get("timeout_ms", 15000))
         stdin_bytes = self._decode_input(params)
-        if stdin_bytes:
-            self._write_pty(stdin_bytes)
 
         cmd_map = {
             "run": "run",
@@ -701,15 +722,55 @@ class GdbBridge:
         if action not in cmd_map:
             raise ValueError(f"unsupported exec action: {action}")
 
-        out, timed_out = self._exec_with_timeout(cmd_map[action], timeout_ms=timeout_ms)
+        note = None
+        effective_action = action
+        if action == "run":
+            if self._at_initial_starti and self._inferior_pid():
+                # Process is already stopped at entry (starti) with PIE/libc breakpoints resolved.
+                # Coerce 'run' to 'continue' so ASLR does not invalidate existing absolute breakpoints.
+                effective_action = "continue"
+                note = "Coerced 'run' to 'continue' because launch mode already stopped at starti (preserving resolved PIE/libc breakpoints)."
+            elif self._logical_breakpoints:
+                # Re-running under ASLR: clear stale absolute breakpoints, starti to refresh maps, then re-apply logical specs.
+                saved = list(self._logical_breakpoints)
+                try:
+                    gdb.execute("delete breakpoints", to_string=True)
+                except Exception:
+                    pass
+                self._logical_breakpoints = []
+                self._ensure_pty()
+                self._exec_with_timeout("starti", timeout_ms=min(timeout_ms, 10000))
+                self._refresh_maps()
+                for bp in saved:
+                    try:
+                        self.handle_break({
+                            "action": "set",
+                            "location": bp["location"],
+                            "temporary": bp.get("temporary", False),
+                            "condition": bp.get("condition"),
+                        })
+                    except Exception:
+                        pass
+                effective_action = "continue"
+                note = "Restarted via starti and re-resolved logical breakpoints under fresh ASLR mappings before continuing."
+
+        if stdin_bytes:
+            self._write_pty(stdin_bytes)
+
+        self._at_initial_starti = False
+        out, timed_out = self._exec_with_timeout(cmd_map[effective_action], timeout_ms=timeout_ms)
         target_out = self._drain_pty(wait_ms=40)
-        return {
+        resp = {
             "action": action,
+            "effective_action": effective_action,
             "timed_out": timed_out,
             "state": self._state_summary(),
             "gdb_output": out[:3000],
             "target_stdout": target_out[:4000],
         }
+        if note:
+            resp["note"] = note
+        return resp
 
     def _inspect_regs(self):
         arch = gdb.selected_frame().architecture().name()
@@ -784,11 +845,12 @@ class GdbBridge:
             slots.append(entry)
         return slots
 
-    def _inspect_fmt_args(self, count=48):
+    def _inspect_fmt_args(self, count=64):
         """
         x86-64 System V ABI printf() argument map:
           arg1=$rsi, arg2=$rdx, arg3=$rcx, arg4=$r8, arg5=$r9, arg6=[$rsp+0x0], arg7=[$rsp+0x8]...
-        Also highlights stack pointer chains (argN -> stack slot argM) for non-stack format strings.
+        Also highlights 1-hop (argN -> argM) and 2-hop (argA -> argB -> argC) stack pointer chains
+        for non-stack (BSS/heap) format strings.
         """
         self._refresh_maps()
         arch = gdb.selected_frame().architecture().name()
@@ -830,6 +892,7 @@ class GdbBridge:
             })
 
         chains = []
+        arg_by_num = {a["arg"]: a for a in args}
         for a in args:
             v = a.pop("val_int")
             if v in addr_to_arg:
@@ -839,16 +902,31 @@ class GdbBridge:
             elif a.get("region") == "[stack]":
                 # Check if pointing to a stack slot beyond our window or unaligned
                 diff = v - rsp
-                if 0 <= diff < 0x400 and diff % ptr_size == 0:
+                if 0 <= diff < 0x600 and diff % ptr_size == 0:
                     target_arg = stack_start_arg + (diff // ptr_size)
                     a["points_to_arg"] = target_arg
                     chains.append(f"arg{a['arg']} ({a['src']}) -> arg{target_arg} ({hex_addr(v)})")
             if a.get("region") is None:
                 a.pop("region", None)
 
+        two_hop_chains = []
+        for a in args:
+            mid_num = a.get("points_to_arg")
+            if mid_num is None:
+                continue
+            mid = arg_by_num.get(mid_num)
+            if not mid:
+                continue
+            end_num = mid.get("points_to_arg")
+            if end_num is not None and end_num != a["arg"] and end_num != mid_num:
+                two_hop_chains.append(
+                    f"arg{a['arg']} ({a['src']}) -> arg{mid_num} ({a['value']}) -> arg{end_num} ({mid['value']})"
+                )
+
         return {
             "rsp": hex_addr(rsp),
             "pointer_chains": chains,
+            "two_hop_chains": two_hop_chains,
             "args": args,
         }
 
@@ -914,8 +992,15 @@ class GdbBridge:
             "note": "pwndbg not loaded in container; use gdb_inspect(views=['memory'], addr=heap_base) for raw chunk inspection",
         }
 
+    def _is_printf_call_site(self):
+        try:
+            insn = strip_ansi(gdb.execute("x/1i $pc", to_string=True))
+            return bool(re.search(r"\b(?:call|bl|blx)\b[^\n]*(?:printf|fprintf|snprintf|dprintf|vprintf)", insn, re.IGNORECASE))
+        except Exception:
+            return False
+
     def handle_inspect(self, params):
-        views = params.get("views") or ["regs", "disasm", "stack"]
+        views = list(params.get("views") or ["regs", "disasm", "stack"])
         count = int(params.get("count", 24))
         state = self._state_summary()
         result = {"state": state}
@@ -923,6 +1008,10 @@ class GdbBridge:
             result["exited"] = True
             result["note"] = "Inferior is not running (process exited before or without hitting breakpoint). Check exec.target_stdout and exec.gdb_output."
             return result
+        auto_included = []
+        if "fmt_args" not in views and self._is_printf_call_site():
+            views.append("fmt_args")
+            auto_included.append("fmt_args")
         for v in views:
             try:
                 if v == "regs":
@@ -934,7 +1023,7 @@ class GdbBridge:
                 elif v == "stack":
                     result["stack"] = self._inspect_stack(count=count)
                 elif v == "fmt_args":
-                    result["fmt_args"] = self._inspect_fmt_args(count=params.get("fmt_count", max(count, 44)))
+                    result["fmt_args"] = self._inspect_fmt_args(count=params.get("fmt_count", max(count, 64)))
                 elif v == "telescope":
                     result["telescope"] = self._inspect_telescope(params.get("addr", "$rsp"), count=count)
                 elif v == "memory":
@@ -947,6 +1036,8 @@ class GdbBridge:
                     result[v] = f"unsupported view: {v}"
             except Exception as exc:
                 result[v] = {"error": str(exc)}
+        if auto_included:
+            result["auto_included_views"] = auto_included
         return result
 
     def handle_eval(self, params):
@@ -956,7 +1047,19 @@ class GdbBridge:
             val = gdb.parse_and_eval(str(expr))
             return {"expr": str(expr), "value": str(val)}
         if cmd:
-            out, timed_out = self._exec_with_timeout(str(cmd), timeout_ms=int(params.get("timeout_ms", 10000)))
+            try:
+                out, timed_out = self._exec_with_timeout(str(cmd), timeout_ms=int(params.get("timeout_ms", 10000)))
+            except Exception as exc:
+                msg = str(exc)
+                if "has unknown type" in msg:
+                    raise RuntimeError(
+                        f"{msg} (Hint: stripped/no-debuginfo ELF; use gdb_break(action='set', location='sym+0x...') or 'pie+0x...' instead of raw gdb_eval break.)"
+                    ) from exc
+                if "Cannot insert breakpoint" in msg or "Cannot access memory" in msg:
+                    raise RuntimeError(
+                        f"{msg} (Hint: ASLR changed PIE base after restart; use gdb_break + gdb_exec(action='continue') instead of raw run/starti with stale addresses.)"
+                    ) from exc
+                raise
             return {
                 "command": str(cmd),
                 "timed_out": timed_out,
@@ -996,7 +1099,7 @@ class GdbBridge:
         insp = self.handle_inspect({
             "views": views,
             "count": params.get("count", 24),
-            "fmt_count": params.get("fmt_count", 48),
+            "fmt_count": params.get("fmt_count", 64),
             "disasm_count": params.get("disasm_count", 10),
             "addr": params.get("addr"),
             "size": params.get("size", 64),

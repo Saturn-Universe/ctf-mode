@@ -22,7 +22,7 @@ Coordinator (`main`) role: triage, dispatch, dynamic intervention, flag submissi
    - Self-recovery under `agent_first`: when a tool returns `effect: "unknown"` (e.g., external MCP timeout or quota error such as `agent_environment_limit`) or a degraded worker reports unconfirmed tool calls, inspect actual platform/board/ledger state (e.g., destroy stale remote environments) before retrying or re-dispatching—never let one blocked challenge stall other waves.
    - If a worker still interrupts with `modelOutput` limit (e.g. `16384/16384`) after runtime auto-continuation, treat it as reasoning-token exhaustion rather than long shell stdout—inspect the ledger first and re-dispatch with a narrowed, concrete next step.
    - Milestone (`kind="milestone"`): acknowledge briefly and end turn.
-   - Steer (`team_steer_member`, <= 5 lines): only on `kind="blocker"`, 2 spinning updates with no new fact, repeated `shell` timeouts in `workerDiagnostics`, or cross-challenge `kind="clue"`.
+   - Steer (`team_steer_member`, <= 5 lines): on `kind="blocker"`, 2 spinning updates with no new fact, repeated `shell` timeouts or raw `gdb`/manual `patchelf`/`.deb` downloads in `workerDiagnostics` (steer back to `gdb_snapshot`/`gdb_open`), cross-challenge `kind="clue"`, or whenever a wake-up/completion reveals another `running` worker has elapsed >5m with <=2 ledger facts (nudge it to focus or switch approach).
    - Stop (`team_stop_member`): only if a steered worker still stalls, paths are exhausted, or a low-ROI task starves slots; release lease, inspect ledger, then re-dispatch or mark `blocked`.
 
 4. Auto `knowledge-wiki` reinforcement (skip silently if modes are absent):
