@@ -2,7 +2,7 @@
 schema_version = 1
 name = "ctf-mode"
 version = "0.4.0"
-min_saturn_version = "0.1.3-dev.10"
+min_saturn_version = "0.1.4-dev.3"
 license = "AGPL-3.0-only"
 homepage = "https://github.com/Saturn-Universe/ctf-mode"
 description = "Multi-challenge parallel CTF orchestration bundle with role tool isolation, dynamic stop-loss, and automatic Knowledge Wiki reinforcement."
@@ -90,7 +90,8 @@ max_parallel_tools = 4
 
 [modes."ctf@1".retry]
 model_max_attempts_per_call = 10
-tool_max_attempts_per_call = 1
+tool_max_attempts_per_call = 3
+tool_outcome_policy = "agent_first"
 base_delay_ms = 3000
 max_delay_ms = 30000
 transport_base_delay_ms = 2000
@@ -109,11 +110,12 @@ image = "ghcr.io/saturn-universe/saturn/saturn-sandbox:latest"
 network = "bridge"
 cap_add = ["SYS_PTRACE"]
 tmpfs_size_mb = 512
+snapshot_exclude = []
 fallback_policy = "fail_closed"
 allow_target_services = true
 worker_allow_target_services = true
 max_targets_per_run = 2
-max_concurrent_containers = 6
+max_concurrent_containers = 8
 allowed_target_capabilities = ["SYS_CHROOT"]
 
 [modes."ctf@1".sandbox.resources]

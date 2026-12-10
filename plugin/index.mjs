@@ -50,14 +50,14 @@ const good = (data, effect = 'none') => ({
   effect,
   outcome: { status: 'success', content: [{ type: 'text', text: JSON.stringify(data) }], data },
 });
-const bad = (error) => ({
+const bad = (error, { retryable = false } = {}) => ({
   effect: 'none',
   outcome: {
     status: 'error',
     error: {
       code: typeof error.code === 'string' ? error.code : 'CTF_OPERATION_FAILED',
       message: error.message,
-      retryable: false,
+      retryable,
     },
   },
 });
@@ -276,7 +276,7 @@ export default {
   version: '0.4.0',
   kind: 'saturn-registrar',
   apiVersion: 1,
-  sdkVersion: '0.1.3-dev.10',
+  sdkVersion: '0.1.4-dev.3',
   async setup(api, config = {}) {
     const { boardToken, boardPublicHost, ...boardSettings } = settingsFor(config);
     if (boardToken) api.registerSecret?.(boardToken);
@@ -291,6 +291,7 @@ export default {
     const sessionGrants = new Map();
     const sessionWakes = new Map();
     const workerStartedAt = new Map();
+    const workerTerminations = new Map();
     const agentMemberIds = new Map();
     const activeDepth1BySubpath = new Map();
     const usedMemberIdsByRun = new Map();
@@ -913,7 +914,8 @@ export default {
       return [assigned];
     }
 
-    function invoke(handler, effect) {
+    const RETRYABLE_SAFE_PLATFORM_TOOLS = new Set(['ctf_platform_sync']);
+    function invoke(handler, effect, toolName = '') {
       return {
         async invoke(input, context) {
           try {
@@ -926,7 +928,10 @@ export default {
           } catch (error) {
             if (typeof error.code !== 'string' || /^[A-Z0-9_]+$/u.test(error.code) === false)
               return bad(fail('CTF_OPERATION_FAILED', 'The operation failed.'));
-            return bad(fail(error.code, redact(error.message)));
+            const retryable =
+              error.code === 'PLATFORM_UNREACHABLE' &&
+              (effect === 'read' || RETRYABLE_SAFE_PLATFORM_TOOLS.has(toolName));
+            return bad(fail(error.code, redact(error.message)), { retryable });
           }
         },
       };
@@ -946,7 +951,7 @@ export default {
           concurrency: 'serial_per_run',
           timeoutMs: name.startsWith('ctf_platform_') ? 120_000 : 10_000,
         },
-        invoke(handler, effects),
+        invoke(handler, effects, name),
         options,
       );
     }
@@ -1135,18 +1140,11 @@ export default {
                   rendered = '';
                 }
               } else if (assignment?.role === 'main') {
-                const statusOrder = { running: 0, blocked: 1, queued: 2, solved: 3 };
-                const ordered = [...snapshot.challenges].sort(
-                  (a, b) => (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9),
-                );
-                const entries = [];
-                for (const challenge of ordered) {
-                  const state = await session.ledger.loadState(challenge.id);
-                  if (state.facts.size > 0 || state.hypotheses.size > 0) {
-                    entries.push({ challenge, state });
-                  }
-                }
-                rendered = redact(renderCoordinatorLedgerXml(entries, DEFAULT_LEDGER_MAX_BYTES));
+                // Skip coordinator prefix background injection until Saturn supports suffix placement
+                // for plugin ContextProviders (Saturn#140): mutating initialBackground across main
+                // turns triggers prefix_changed resets and invalidates the coordinator prompt cache.
+                // Coordinator reads fresh ledger state via ctf_query_ledger (tail-appended tool output).
+                rendered = '';
               } else {
                 rendered = '';
               }
@@ -1463,7 +1461,22 @@ export default {
                 elapsedMs: Math.max(0, nowMs - startedMs),
                 errorCount: 0,
                 shellTimeouts: 0,
+                unknownEffectCount: 0,
               });
+            }
+            for (const [memberId, termination] of workerTerminations.entries()) {
+              if (!stats.has(memberId)) {
+                stats.set(memberId, {
+                  memberId,
+                  settledCalls: 0,
+                  errorCount: 0,
+                  shellTimeouts: 0,
+                  unknownEffectCount: 0,
+                  lastStatus: termination.status,
+                });
+              } else {
+                stats.get(memberId).lastStatus = termination.status;
+              }
             }
             for (const record of page?.records ?? []) {
               if (record.role === 'main') continue;
@@ -1472,16 +1485,22 @@ export default {
               let entry = stats.get(key);
               if (!entry) {
                 const startedMs = workerStartedAt.get(key);
+                const termination = workerTerminations.get(key);
                 entry = {
                   memberId: key,
                   settledCalls: 0,
                   ...(startedMs !== undefined ? { elapsedMs: Math.max(0, nowMs - startedMs) } : {}),
                   errorCount: 0,
                   shellTimeouts: 0,
+                  unknownEffectCount: 0,
+                  ...(termination ? { lastStatus: termination.status } : {}),
                 };
                 stats.set(key, entry);
               }
               entry.settledCalls += 1;
+              if (record.effect === 'unknown') {
+                entry.unknownEffectCount += 1;
+              }
               if (record.outcome?.status && record.outcome.status !== 'success') {
                 entry.errorCount += 1;
                 const code = record.outcome.error?.code ?? record.outcome.status;
@@ -1491,6 +1510,7 @@ export default {
                 entry.lastError = {
                   toolName: record.toolName,
                   code,
+                  ...(record.effect === 'unknown' ? { effect: 'unknown' } : {}),
                   ...(record.outcome.error?.message
                     ? { message: redact(String(record.outcome.error.message).slice(0, 200)) }
                     : {}),
@@ -1500,6 +1520,8 @@ export default {
             const flagged = [...stats.values()].filter(
               (entry) =>
                 entry.errorCount > 0 ||
+                entry.unknownEffectCount > 0 ||
+                (entry.lastStatus && entry.lastStatus !== 'completed') ||
                 entry.settledCalls >= 25 ||
                 (typeof entry.elapsedMs === 'number' && entry.elapsedMs >= 600_000),
             );
@@ -2315,8 +2337,18 @@ export default {
       recordUsedMemberId(event.runId, event.memberId);
       if (event.phase === 'started') {
         workerStartedAt.set(event.memberId, Date.now());
+        workerTerminations.delete(event.memberId);
       } else if (event.phase === 'completed') {
         workerStartedAt.delete(event.memberId);
+        if (event.status === 'failed' || event.status === 'interrupted') {
+          if (workerTerminations.size >= 256) {
+            const oldest = workerTerminations.keys().next().value;
+            if (oldest !== undefined) workerTerminations.delete(oldest);
+          }
+          workerTerminations.set(event.memberId, { status: event.status, at: Date.now() });
+        } else {
+          workerTerminations.delete(event.memberId);
+        }
       }
       const subpath = event.workSubpath?.trim().replaceAll('\\', '/').replace(/\/+$/, '');
       if (!subpath) return;
@@ -2598,6 +2630,7 @@ export default {
       sessionGrants.clear();
       sessionWakes.clear();
       workerStartedAt.clear();
+      workerTerminations.clear();
       agentMemberIds.clear();
       activeDepth1BySubpath.clear();
       usedMemberIdsByRun.clear();

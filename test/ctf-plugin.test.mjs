@@ -2984,7 +2984,8 @@ it('injects challenge-scoped ledger XML with readable authorRole and caches per 
   assert.match(workerXml, /\[REDACTED\]/);
   assert.ok(!workerXml.includes(secretValue));
 
-  // Main receives <ctf_fact_ledger scope="coordinator"> summarizing active challenges and verified facts
+  // Main skips prefix background ledger injection to avoid cross-turn prefix_changed KV-cache resets
+  // (Saturn#140); coordinator reads fresh ledger state via ctf_query_ledger instead.
   const mainCtx = await providerEntry.provider.collect({
     runId: 'run-1',
     sessionId: 'default',
@@ -2992,13 +2993,9 @@ it('injects challenge-scoped ledger XML with readable authorRole and caches per 
     turnId: 'turn-main-1',
     state: { surface: { items: [], continuations: [] } },
   });
-  assert.equal(mainCtx.background.length, 1);
-  const mainXml = mainCtx.background[0].text;
-  assert.match(mainXml, /<ctf_fact_ledger scope="coordinator">/);
-  assert.match(mainXml, /\[Challenge web \|/);
-  assert.match(mainXml, /\[F1 by blogworker4\]/);
+  assert.equal(mainCtx.background.length, 0);
 
-  // Mid-turn continuation preserves snapshot for KV-cache stability; new turn refreshes with new fact
+  // Mid-turn continuation preserves worker snapshot for KV-cache stability; new turn refreshes with new fact
   payload(
     await a.call(
       'record_fact',
@@ -3011,28 +3008,40 @@ it('injects challenge-scoped ledger XML with readable authorRole and caches per 
       'w-uuid-4',
     ),
   );
-  const midTurnCtx = await providerEntry.provider.collect({
+  const midTurnWorkerCtx = await providerEntry.provider.collect({
     runId: 'run-1',
     sessionId: 'default',
-    agentSessionId: 'main',
-    turnId: 'turn-main-1',
+    agentSessionId: 'w-uuid-5',
+    turnId: 'turn-w5-1',
     state: {
       surface: {
-        items: [{ active: true, message: { id: 'msg-1', turnId: 'turn-main-1' } }],
+        items: [{ active: true, message: { id: 'msg-1', turnId: 'turn-w5-1' } }],
         continuations: [{ active: true, assistantMessageId: 'msg-1' }],
       },
     },
   });
-  assert.equal(midTurnCtx.background[0].text, mainXml);
+  assert.equal(midTurnWorkerCtx.background[0].text, workerXml);
 
-  const nextTurnCtx = await providerEntry.provider.collect({
+  const nextTurnWorkerCtx = await providerEntry.provider.collect({
+    runId: 'run-1',
+    sessionId: 'default',
+    agentSessionId: 'w-uuid-5',
+    turnId: 'turn-w5-2',
+    state: { surface: { items: [], continuations: [] } },
+  });
+  assert.match(nextTurnWorkerCtx.background[0].text, /hook_changeset_promote/);
+
+  const mainNextCtx = await providerEntry.provider.collect({
     runId: 'run-1',
     sessionId: 'default',
     agentSessionId: 'main',
     turnId: 'turn-main-2',
     state: { surface: { items: [], continuations: [] } },
   });
-  assert.match(nextTurnCtx.background[0].text, /hook_changeset_promote/);
+  assert.equal(mainNextCtx.background.length, 0);
+
+  const queriedMain = payload(await a.call('query_ledger', { challengeId: 'web' }, 'main'));
+  assert.ok(queriedMain.facts.some((fact) => fact.summary.includes('hook_changeset_promote')));
 });
 
 it('guards main spawn_team against missing/unregistered/duplicate workSubpath and fixes worker lifecycle state machine', async () => {
@@ -3657,4 +3666,88 @@ it('supports external compact-runtime-home session paths outside workspaceRoot w
   const escaped = await escapingHost.call('board_status', { compact: true }, 'main', 'sess-bad');
   assert.equal(escaped.status, 'error');
   assert.equal(escaped.error.code, 'INVALID_PATH');
+});
+
+it('marks transient PLATFORM_UNREACHABLE retryable on ctf_platform_sync and surfaces degraded worker status and unknown effects in workerDiagnostics', async () => {
+  const root = await workspace();
+  await mkdir(path.join(root, 'web'), { recursive: true });
+  await writeFile(path.join(root, 'web', 'README.md'), 'Web task');
+
+  let failRequests = false;
+  const platformUrl = await mockHttp((req, res) => {
+    if (failRequests) {
+      req.socket.destroy();
+      return;
+    }
+    if (req.url === '/api/v1/challenges') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, data: [] }));
+    }
+    res.writeHead(404).end();
+  });
+
+  const a = await host(
+    root,
+    {},
+    {
+      queryToolExecutions: async () => ({
+        records: [
+          {
+            role: 'worker',
+            memberId: 'w-degraded',
+            toolName: 'mcp_ext_start_env',
+            effect: 'unknown',
+            outcome: {
+              status: 'error',
+              error: { code: 'MCP_TOOL_ERROR', message: 'quota reached' },
+            },
+          },
+        ],
+      }),
+    },
+  );
+  payload(await a.call('scan_workspace'));
+  payload(
+    await a.call('platform_connect', {
+      platform: 'ctfd',
+      baseUrl: platformUrl,
+      auth: { token: 'ctfd-retry-token' },
+    }),
+  );
+
+  // Drop connections -> ctf_platform_sync returns retryable: true; ctf_platform_submit stays retryable: false
+  failRequests = true;
+  const syncErr = await a.call('platform_sync', {});
+  assert.equal(syncErr.status, 'error');
+  assert.equal(syncErr.error.code, 'PLATFORM_UNREACHABLE');
+  assert.equal(syncErr.error.retryable, true);
+
+  const submitErr = await a.call('platform_submit', { challengeId: 'web', flag: 'flag{test}' });
+  assert.equal(submitErr.status, 'error');
+  assert.equal(submitErr.error.retryable, false);
+
+  // Abnormal worker lifecycle completion + unknown-effect tool records show up in workerDiagnostics
+  await a.emitWorkerLifecycle({
+    runId: 'run-dev3',
+    sessionId: 'default',
+    memberId: 'w-degraded',
+    parentMemberId: 'main',
+    workSubpath: 'web',
+    phase: 'started',
+  });
+  await a.emitWorkerLifecycle({
+    runId: 'run-dev3',
+    sessionId: 'default',
+    memberId: 'w-degraded',
+    parentMemberId: 'main',
+    workSubpath: 'web',
+    phase: 'completed',
+    status: 'interrupted',
+  });
+  const status = payload(await a.call('board_status', { compact: true }));
+  const diag = status.workerDiagnostics?.find((d) => d.memberId === 'w-degraded');
+  assert.ok(diag, 'expected workerDiagnostics entry for w-degraded');
+  assert.equal(diag.lastStatus, 'interrupted');
+  assert.equal(diag.unknownEffectCount, 1);
+  assert.equal(diag.lastError?.effect, 'unknown');
 });

@@ -83,11 +83,11 @@ const modeText = await readFile(path.join(repo, 'mode.toml'), 'utf8');
 const sections = parseSections(modeText);
 const MODE = 'modes."ctf@1"';
 
-it('declares Mode Bundle v1 metadata targeting Saturn >= 0.1.3-dev.10', () => {
+it('declares Mode Bundle v1 metadata targeting Saturn >= 0.1.4-dev.3', () => {
   assert.equal(num(read(sections, 'bundle', 'schema_version')), 1);
   assert.equal(strip(read(sections, 'bundle', 'name')), 'ctf-mode');
   assert.equal(strip(read(sections, 'bundle', 'version')), '0.4.0');
-  assert.equal(strip(read(sections, 'bundle', 'min_saturn_version')), '0.1.3-dev.10');
+  assert.equal(strip(read(sections, 'bundle', 'min_saturn_version')), '0.1.4-dev.3');
   assert.equal(strip(read(sections, 'bundle', 'license')), 'AGPL-3.0-only');
   assert.equal(strip(read(sections, 'bundle', 'homepage')), 'https://github.com/Saturn-Universe/ctf-mode');
   assert.equal(flag(read(sections, MODE, 'remote_write')), false);
@@ -134,6 +134,8 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['main.md'].includes('never bundle multiple unrelated challenges'));
   assert.ok(promptContents['main.md'].includes('workerDiagnostics'));
   assert.ok(promptContents['main.md'].includes('<ctf_fact_ledger>'));
+  assert.ok(promptContents['main.md'].includes('agent_first'));
+  assert.ok(promptContents['main.md'].includes('effect: "unknown"'));
   assert.ok(promptContents['main.md'].includes('modelOutput'));
   assert.ok(promptContents['main.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
   assert.ok(!promptContents['main.md'].includes('WSL2'));
@@ -156,6 +158,8 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   }
   assert.ok(promptContents['worker.md'].includes('timeout N'));
   assert.ok(promptContents['worker.md'].includes('ask_operator'));
+  assert.ok(promptContents['worker.md'].includes('external-MCP-managed'));
+  assert.ok(promptContents['worker.md'].includes('effect: "unknown"'));
   assert.ok(promptContents['worker.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
   assert.ok(!promptContents['worker.md'].includes('WSL2'));
 });
@@ -263,7 +267,8 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
 
   const retry = `${MODE}.retry`;
   assert.equal(num(read(sections, retry, 'model_max_attempts_per_call')), 10);
-  assert.equal(num(read(sections, retry, 'tool_max_attempts_per_call')), 1);
+  assert.equal(num(read(sections, retry, 'tool_max_attempts_per_call')), 3);
+  assert.equal(strip(read(sections, retry, 'tool_outcome_policy')), 'agent_first');
   assert.equal(num(read(sections, retry, 'base_delay_ms')), 3000);
   assert.equal(num(read(sections, retry, 'max_delay_ms')), 30000);
   assert.equal(num(read(sections, retry, 'transport_base_delay_ms')), 2000);
@@ -281,11 +286,12 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   assert.equal(strip(read(sections, sandbox, 'image')), 'ghcr.io/saturn-universe/saturn/saturn-sandbox:latest');
   assert.equal(strip(read(sections, sandbox, 'network')), 'bridge');
   assert.deepEqual(strings(read(sections, sandbox, 'cap_add')), ['SYS_PTRACE']);
+  assert.deepEqual(strings(read(sections, sandbox, 'snapshot_exclude')), []);
   assert.equal(strip(read(sections, sandbox, 'fallback_policy')), 'fail_closed');
   assert.equal(flag(read(sections, sandbox, 'allow_target_services')), true);
   assert.equal(flag(read(sections, sandbox, 'worker_allow_target_services')), true);
   assert.equal(num(read(sections, sandbox, 'max_targets_per_run')), 2);
-  assert.equal(num(read(sections, sandbox, 'max_concurrent_containers')), 6);
+  assert.equal(num(read(sections, sandbox, 'max_concurrent_containers')), 8);
   assert.deepEqual(strings(read(sections, sandbox, 'allowed_target_capabilities')), ['SYS_CHROOT']);
 
   const pluginSection = `${MODE}.plugins.ctf`;
