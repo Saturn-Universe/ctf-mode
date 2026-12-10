@@ -275,6 +275,34 @@ export function isLiveWriteupSearchQuery(query, { eventTokens = [], challengeTit
   return false;
 }
 
+export function checkWorkerGdbShellGuard(command) {
+  if (typeof command !== 'string' || !command.trim()) return undefined;
+  const text = command;
+  // Detect direct invocation of raw gdb / gdb-multiarch / pwndbg / gdbserver as a command
+  // (at start of line or after shell command separators/wrappers, avoiding paths like .saturn-gdb-cache or `kenv.py gdb-cmd`).
+  const rawGdbRe =
+    /(?:^|[;&|\n`($]\s*|\b(?:timeout\s+\S+\s+|sudo\s+|env\s+(?:\S+=\S+\s+)*|exec\s+))(?:\/[^\s;&|]*\/)?(?:gdb-multiarch|gdbserver|pwndbg|gdb)(?=\s|$|[;&|])/mu;
+  if (rawGdbRe.test(text)) {
+    return 'Direct GDB invocation in shell/start_process is blocked in ctf@1. Use the built-in gdb_* MCP tools (gdb_snapshot, gdb_open, gdb_break, gdb_exec, gdb_inspect, gdb_eval, gdb_close) instead.';
+  }
+  // Detect pwntools gdb.attach / gdb.debug calls inside inline python commands
+  if (/\bgdb\.(?:attach|debug)\s*\(/u.test(text)) {
+    return 'Do not invoke pwntools gdb.attach()/gdb.debug() via shell. Use gdb_open(mode="launch"|"attach") + gdb_break + gdb_exec(action="continue") + gdb_inspect instead.';
+  }
+  // Detect manual glibc .deb downloads or manual patchelf invocations
+  const manualLibcDebRe =
+    /(?:libc6_[0-9][^/\s'"]*\.deb|pool\/main\/g\/glibc|old-releases\.ubuntu\.com\/ubuntu\/pool\/main\/g\/glibc|launchpad\.net\/[^\s'"]*libc6_|dpkg-deb\s+[^\n;|&]*libc)/iu;
+  if (manualLibcDebRe.test(text)) {
+    return 'Manual glibc .deb download/extraction in shell is blocked. Call gdb_snapshot (default auto_patch_libc: true) directly—it automatically fetches matching ld.so, patches the binary into /workspace/.saturn-gdb-cache/, and returns effective_binary for exp.py.';
+  }
+  const manualPatchelfRe =
+    /(?:^|[;&|\n`($]\s*|\b(?:timeout\s+\S+\s+|sudo\s+))(?:\/[^\s;&|]*\/)?patchelf(?=\s+--|\s+-)/mu;
+  if (manualPatchelfRe.test(text)) {
+    return 'Manual patchelf in shell is blocked. Call gdb_snapshot (default auto_patch_libc: true) directly—it automatically patches bundled libc.so.6 + matching ld.so into /workspace/.saturn-gdb-cache/ and returns effective_binary for exp.py.';
+  }
+  return undefined;
+}
+
 export default {
   id: 'ctf',
   version: '0.4.0',
@@ -1174,6 +1202,7 @@ export default {
                 source: 'ctf:fact-ledger',
                 priority: 20,
                 required: false,
+                placement: 'suffix',
                 text: rendered,
               },
             ],
@@ -2558,6 +2587,20 @@ export default {
         const args = request?.arguments;
         if (request?.role === 'main' && MAIN_WORKSPACE_READ_TOOLS.has(toolName)) {
           await ensureMainLocalWorkspaceSynced(request);
+        }
+        if (request?.role === 'worker' && (toolName === 'shell' || toolName === 'start_process') && args && typeof args === 'object') {
+          const cmdStr =
+            typeof args.command === 'string'
+              ? args.command
+              : Array.isArray(args.argv)
+                ? args.argv.join(' ')
+                : typeof args.cmd === 'string'
+                  ? args.cmd
+                  : '';
+          const gdbGuardReason = checkWorkerGdbShellGuard(cmdStr);
+          if (gdbGuardReason) {
+            return { decision: 'deny', reason: gdbGuardReason };
+          }
         }
         if (toolName === 'spawn_team' && args && typeof args === 'object') {
           const members = Array.isArray(args.members) ? args.members : [];

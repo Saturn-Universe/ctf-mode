@@ -78,7 +78,7 @@ max_concurrency = 5
 max_active_depth1 = 3
 max_depth = 2
 worker_soft_checkpoint_ms = 300000
-coordinator_poll_interval_ms = 600000
+coordinator_poll_interval_ms = 240000
 
 [modes."ctf@1".limits]
 max_model_attempts = 0
@@ -197,7 +197,7 @@ auto_approve_tools = [
 max_active_challenges = 3
 max_helpers_per_challenge = 2
 board_port = 0
-coordinator_poll_interval_ms = 600000
+coordinator_poll_interval_ms = 240000
 auto_submit = false
 max_remote_instances = 1
 instance_cooldown_ms = 30000

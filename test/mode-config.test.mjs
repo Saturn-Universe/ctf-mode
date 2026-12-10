@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
@@ -166,6 +166,11 @@ it('externalizes all prompts into <=16 KiB UTF-8 Markdown files and covers dynam
   assert.ok(promptContents['worker.md'].includes('effect: "unknown"'));
   assert.ok(promptContents['worker.md'].includes('Docker sandbox or a Linux environment with standard analysis toolchains'));
   assert.ok(!promptContents['worker.md'].includes('WSL2'));
+  assert.ok(promptContents['worker.md'].includes('Mandatory GDB-MCP debugging'));
+  assert.ok(promptContents['worker.md'].includes('gdb-mcp-debugging'));
+  assert.ok(promptContents['worker.md'].includes('gdb_open(mode="remote"'));
+  assert.ok(promptContents['worker.md'].includes('gdb_close'));
+  assert.ok(promptContents['main.md'].includes('gdb_snapshot`/`gdb_open'));
 });
 
 it('enforces role-level tool isolation for main and worker including run_process denial', () => {
@@ -264,7 +269,7 @@ it('configures reasoning, team, runtime tuning, sandbox, and plugin grants consi
   assert.equal(num(read(sections, team, 'max_active_depth1')), 3);
   assert.equal(num(read(sections, team, 'max_depth')), 2);
   assert.equal(num(read(sections, team, 'worker_soft_checkpoint_ms')), 300000);
-  assert.equal(num(read(sections, team, 'coordinator_poll_interval_ms')), 600000);
+  assert.equal(num(read(sections, team, 'coordinator_poll_interval_ms')), 240000);
 
   const limits = `${MODE}.limits`;
   for (const zeroKey of [
@@ -424,8 +429,39 @@ it('provides a valid assets/ctf-wiki-schema.md compatible with knowledge-wiki', 
   }
 });
 
-it('does not bundle built-in skills so user-installed domain skills are never shadowed', async () => {
-  await assert.rejects(access(path.join(repo, 'skills')), { code: 'ENOENT' });
+it('bundles only the dedicated gdb-mcp-debugging tool skill without shadowing generic domain skills', async () => {
+  const skillsRoot = path.join(repo, 'skills');
+  const entries = (await readdir(skillsRoot, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+  assert.deepEqual(entries, ['gdb-mcp-debugging']);
+  for (const generic of ['pwn', 'reverse', 'web', 'crypto', 'forensics', 'misc', 'ctf']) {
+    assert.ok(!entries.includes(generic), `built-in skills must not shadow generic domain skill "${generic}"`);
+  }
+
+  const skillDir = path.join(skillsRoot, 'gdb-mcp-debugging');
+  const skillMd = await readFile(path.join(skillDir, 'SKILL.md'), 'utf8');
+  assert.ok(!skillMd.includes('\r\n'), 'skills/gdb-mcp-debugging/SKILL.md must use LF');
+  const fmMatch = /^---\n([\s\S]*?)\n---\n([\s\S]+)$/.exec(skillMd);
+  assert.ok(fmMatch, 'SKILL.md must contain YAML frontmatter and body');
+  assert.match(fmMatch[1], /^name:\s*gdb-mcp-debugging$/m);
+  assert.match(fmMatch[1], /^description:\s*.+$/m);
+  assert.ok(fmMatch[2].includes('gdb_snapshot'));
+  assert.ok(fmMatch[2].includes('gdb_open'));
+  assert.ok(fmMatch[2].includes('gdb_close'));
+  assert.ok(fmMatch[2].includes('path="<path>"'), 'SKILL.md read_resource example must use path="<path>"');
+  assert.ok(!fmMatch[2].includes('resource="<path>"'), 'SKILL.md must not use invalid resource="<path>" field');
+
+  const expectedRefs = [
+    'references/stack-and-fmt.md',
+    'references/heap-debugging.md',
+    'references/attach-and-core.md',
+    'references/kernel-remote.md',
+  ];
+  for (const rel of expectedRefs) {
+    assert.ok(skillMd.includes(rel), `SKILL.md must reference ${rel}`);
+    const refText = await readFile(path.join(skillDir, rel), 'utf8');
+    assert.ok(refText.trim().length > 0, `${rel} must be non-empty`);
+    assert.ok(!refText.includes('\r\n'), `${rel} must use LF`);
+  }
 });
 
 it('passes Saturn >= 0.1.3-dev.2 `saturn mode check` offline validation when checkout or global CLI is present', async (t) => {

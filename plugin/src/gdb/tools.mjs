@@ -62,7 +62,7 @@ export function createGdbToolSpecs() {
       effects: 'non_idempotent_write',
       timeoutMs: 90_000,
       description:
-        'Open a persistent GDB debugging session inside the worker sandbox (modes: launch, attach, core, remote). Auto-aligns bundled libc.so.6 + matching ld.so by default when launching.',
+        'Open a persistent GDB debugging session inside the worker sandbox (modes: launch, attach, core, remote). Launch mode auto-aligns bundled libc.so.6 + matching ld.so and stops at entry (starti), so set breakpoints via gdb_break and resume with gdb_exec(action="continue") rather than action="run".',
       inputSchema: schema({
         mode: { type: 'string', enum: ['launch', 'attach', 'core', 'remote'] },
         binary: str,
@@ -101,7 +101,7 @@ export function createGdbToolSpecs() {
       effects: 'non_idempotent_write',
       timeoutMs: 60_000,
       description:
-        'Control execution in an open GDB session (run, continue, stepi, nexti, step, next, finish, interrupt), optionally feeding stdin bytes and returning captured target stdout.',
+        'Control execution in an open GDB session (continue, stepi, nexti, step, next, finish, interrupt, run), optionally feeding stdin bytes and returning captured target stdout. After gdb_open(mode="launch") + gdb_break, use action="continue" (not "run").',
       inputSchema: schema(
         {
           session_id: str,

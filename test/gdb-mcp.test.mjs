@@ -6,7 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import plugin from '../plugin/index.mjs';
+import plugin, { checkWorkerGdbShellGuard } from '../plugin/index.mjs';
 import { GdbSessionManager } from '../plugin/src/gdb/session-manager.mjs';
 import { GDB_TOOL_NAMES } from '../plugin/src/gdb/tools.mjs';
 
@@ -45,6 +45,35 @@ test('ctf-mode plugin registers all 7 gdb_* tools scoped strictly to worker role
   } finally {
     await disposeFn?.();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('checkWorkerGdbShellGuard blocks raw gdb, pwntools gdb.attach, manual glibc .deb, and patchelf without false positives', () => {
+  // Blocked patterns
+  for (const cmd of [
+    'gdb -batch -ex "b main" ./pwn',
+    'cd /workspace && gdb-multiarch ./vmlinux',
+    'timeout 20 gdb ./pwn',
+    'pwndbg ./ezheap',
+    'gdbserver :1234 ./pwn',
+    'python3 -c "from pwn import *; p=process(\'./pwn\'); gdb.attach(p)"',
+    'curl -sL -O https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.23-0ubuntu11.3_amd64.deb',
+    'dpkg-deb -x libc6.deb ex',
+    'patchelf --set-interpreter ./ld-2.23.so ./pwn',
+  ]) {
+    assert.ok(checkWorkerGdbShellGuard(cmd), `expected guard to block: ${cmd}`);
+  }
+
+  // Allowed legitimate commands
+  for (const cmd of [
+    'ls -la /workspace/.saturn-gdb-cache/patched/*/',
+    'python3 kenv.py gdb-cmd vuln.ko --sections-file dump.txt',
+    'which patchelf checksec file',
+    'readelf -sW /workspace/libc.so.6 | grep system',
+    'objdump -d -M intel /workspace/pwn | head -n 60',
+    'python3 exp.py',
+  ]) {
+    assert.equal(checkWorkerGdbShellGuard(cmd), undefined, `expected guard to allow: ${cmd}`);
   }
 });
 
